@@ -1,31 +1,36 @@
 <Project>
-  <PropertyGroup>
-    <Authors>mohamadrezant</Authors>
-    <RepositoryType>git</RepositoryType>
-    <RepositoryUrl>https://github.com/mohamadrezant/Relay</RepositoryUrl>
-    <PackageProjectUrl>https://github.com/mohamadrezant/Relay</PackageProjectUrl>
+	<PropertyGroup>
+		<!-- Target Frameworks -->
+		<TargetFrameworks>net10.0;net11.0</TargetFrameworks>
 
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+		<!-- Package Metadata -->
+		<Authors>mohamadrezant</Authors>
+		<RepositoryType>git</RepositoryType>
+		<RepositoryUrl>https://github.com/mohamadrezant/Relay</RepositoryUrl>
+		<PackageProjectUrl>https://github.com/mohamadrezant/Relay</PackageProjectUrl>
 
-    <PackageId>$(MSBuildProjectName)</PackageId>
-    <Version Condition="'$(Version)' == ''">1.0.0</Version>
-    <Description>A modular .NET library providing Dispatcher, Mapper, and Validation features.</Description>
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+		<PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
 
-    <PackageIcon>icon.png</PackageIcon>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
+		<PackageId>$(MSBuildProjectName)</PackageId>
+		<Version Condition="'$(Version)' == ''">1.0.0</Version>
 
-    <Copyright>Copyright © 2026 mohamadrezant</Copyright>
-    <IsPackable>true</IsPackable>
-  </PropertyGroup>
+		<Description>A modular .NET library providing Dispatcher, Mapper, Validation, and Authorization features.</Description>
 
-  <ItemGroup>
-    <None Include="$(MSBuildThisFileDirectory)images\icon.png"
-      Pack="true"
-      PackagePath="icon.png" />
+		<PackageIcon>icon.png</PackageIcon>
+		<PackageReadmeFile>README.md</PackageReadmeFile>
 
-    <None Include="$(MSBuildThisFileDirectory)\README.md"
-      Pack="true"
-      PackagePath="\" />
-  </ItemGroup>
+		<Copyright>Copyright © 2026 mohamadrezant</Copyright>
+		<IsPackable>true</IsPackable>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<None Include="$(MSBuildThisFileDirectory)images\icon.png"
+			  Pack="true"
+			  PackagePath="icon.png" />
+
+		<None Include="$(MSBuildThisFileDirectory)README.md"
+			  Pack="true"
+			  PackagePath="/" />
+	</ItemGroup>
 </Project>

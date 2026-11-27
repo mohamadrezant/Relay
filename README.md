@@ -13,6 +13,7 @@ A lightweight and extensible application infrastructure library for .NET.
 * Object Mapping
 * Expression-based Projection
 * Validation
+* Authorization
 * Dependency Injection
 * Assembly-based registration
 
@@ -30,6 +31,7 @@ Relay is designed around a simple idea:
 * [Project Structure](#project-structure)
 * [Getting Started](#getting-started)
 * [Relay Builder](#relay-builder)
+* [Feature Builder Flow](#feature-builder-flow)
 * [Assembly Discovery](#assembly-discovery)
 * [Dispatcher](#dispatcher)
 
@@ -39,27 +41,68 @@ Relay is designed around a simple idea:
   * [Events](#events)
   * [Invocation Modes](#invocation-modes)
   * [Pipeline Behaviors](#pipeline-behaviors)
+  * [Pipeline Execution](#pipeline-execution)
+  * [Pipeline Ordering](#pipeline-ordering)
   * [Outbox](#outbox)
+  * [Outbox Store](#outbox-store)
+  * [OutboxContext](#outboxcontext)
 * [Mapper](#mapper)
 
   * [Mapping Profiles](#mapping-profiles)
   * [Object Mapping](#object-mapping)
   * [Collection Mapping](#collection-mapping)
-  * [Queryable Projection](#queryable-projection)
+  * [Reflection-Based Mapper](#reflection-based-mapper)
+  * [Collection Mapping with Reflection](#collection-mapping-with-reflection)
+  * [IQueryable Projection](#iqueryable-projection)
 * [Validation](#validation)
 
+  * [Validation Resolver](#validation-resolver)
   * [Validators](#validators)
   * [ValidationResult](#validationresult)
+  * [ThrowOnFailure](#throwonfailure)
   * [ValidationException](#validationexception)
+  * [Validation Extensions](#validation-extensions)
+* [Authorization](#authorization)
+
+  * [Authorization Resolver](#authorization-resolver)
+  * [Authorizers](#authorizers)
+  * [AuthorizationResult](#authorizationresult)
+  * [AccessDeniedException](#accessdeniedexception)
+  * [Authorization Pipeline Behavior](#authorization-pipeline-behavior)
 * [Pagination](#pagination)
+
+  * [Keyset Pagination](#keyset-pagination)
 * [Dependency Injection](#dependency-injection)
+
+  * [Dispatcher Registration](#dispatcher-registration)
+  * [Mapper Registration](#mapper-registration)
+  * [Validation Registration](#validation-registration)
+  * [Authorization Registration](#authorization-registration)
 * [In-Memory Adapters](#in-memory-adapters)
+
+  * [Dispatcher In-Memory Adapter](#dispatcher-in-memory-adapter)
+  * [Handler Assembly Scanning](#handler-assembly-scanning)
+  * [Mapper In-Memory Adapter](#mapper-in-memory-adapter)
+  * [Validation In-Memory Adapter](#validation-in-memory-adapter)
+  * [Authorization In-Memory Adapter](#authorization-in-memory-adapter)
+  * [Typical Configuration](#typical-configuration)
 * [Extending Relay](#extending-relay)
-* [Package Structure](#package-structure)
+
+  * [Custom Dispatcher](#custom-dispatcher)
+  * [Custom Outbox](#custom-outbox)
+  * [Custom Mapper](#custom-mapper)
+  * [Custom Validation](#custom-validation)
+  * [Custom Authorization](#custom-authorization)
+* [Error Handling](#error-handling)
+* [CQRS Model](#cqrs-model)
 * [Design Principles](#design-principles)
+* [Package Structure](#package-structure)
 * [Current Status](#current-status)
 * [Roadmap](#roadmap)
+* [Important Implementation Notes](#important-implementation-notes)
+* [Example Application Structure](#example-application-structure)
 * [License](#license)
+* [Summary](#summary)
 
 ---
 
@@ -94,13 +137,13 @@ while the current implementation can use:
 InMemoryDispatcherAdapter
 ```
 
-The same approach is used for mapping and validation.
+The same approach is used for mapping, validation and authorization.
 
 ---
 
 # Features
 
-## Dispatcher
+## Dispatcher Feature
 
 Relay Dispatcher supports:
 
@@ -115,7 +158,7 @@ Relay Dispatcher supports:
 * Handler discovery
 * Dependency Injection-based handler resolution
 
-## Mapper
+## Mapper Feature
 
 Relay Mapper supports:
 
@@ -126,7 +169,7 @@ Relay Mapper supports:
 * `IQueryable` projection
 * Expression-based mapping
 
-## Validation
+## Validation Feature
 
 Relay Validation supports:
 
@@ -136,6 +179,17 @@ Relay Validation supports:
 * Property-level errors
 * Validation exceptions
 * Common `NotNull` and `NotFound` helpers
+
+## Authorization Feature
+
+Relay Authorization supports:
+
+* Request authorizers
+* Authorization resolver
+* Authorization results
+* Operation-level errors
+* Access denied exceptions
+* `ThrowOnFailure` helper
 
 ## Infrastructure
 
@@ -153,20 +207,20 @@ Relay provides:
 Relay is divided into independent features.
 
 ```text
-                              Relay
-                                │
-          ┌─────────────────────┼─────────────────────┐
-          │                     │                     │
-          ▼                     ▼                     ▼
-     Dispatcher              Mapper              Validation
-          │                     │                     │
-          ▼                     ▼                     ▼
-       Adapter               Adapter               Adapter
-          │                     │                     │
-          └─────────────────────┼─────────────────────┘
-                                │
-                                ▼
-                         Application / DI
+                                        Relay
+                                          │
+          ┌────────────────────┬──────────┼─────────┬────────────────────┐
+          │                    │                    │                    │
+          ▼                    ▼                    ▼                    ▼
+     Dispatcher             Mapper             Validation          Authorization
+          │                    │                    │                    │
+          ▼                    ▼                    ▼                    ▼
+       Adapter              Adapter              Adapter              Adapter
+          │                    │                    │                    │
+          └────────────────────┴──────────┼─────────┴────────────────────┘
+                                          │
+                                          ▼
+                                  Application / DI
 ```
 
 Each feature exposes its own abstractions and builder.
@@ -186,6 +240,10 @@ Relay
 │
 ├── Relay.DependencyInjection
 ├── Relay.FeatureBuilder.Abstractions
+│
+├── Authorization/
+│   ├── Relay.Authorization
+│   └── Relay.Authorization.Adapters.InMemory
 │
 ├── Dispatcher/
 │   ├── Relay.Dispatcher
@@ -209,6 +267,10 @@ src/
 │
 ├── Relay.FeatureBuilder.Abstractions/
 │
+├── Authorization/
+│   ├── Relay.Authorization/
+│   └── Relay.Authorization.Adapters.InMemory/
+│
 ├── Dispatcher/
 │   ├── Relay.Dispatcher/
 │   └── Relay.Dispatcher.Adapters.InMemory/
@@ -222,10 +284,13 @@ src/
     └── Relay.Validation.Adapters.InMemory/
 ```
 
+`Authorization/`, `Dispatcher/`, `Mapper/` and `Validation/` are solution folders in `Relay.slnx`. On disk every project is located directly under `src/`.
+
 All current projects target:
 
 ```text
 .NET 10
+.NET 11
 ```
 
 ---
@@ -234,7 +299,7 @@ All current projects target:
 
 ## Installation
 
-For most applications, install the main `Relay.DependencyInjection` package. It provides the `AddRelay(...)` entry point and automatically brings in the default in-memory implementations of Dispatcher, Mapper, and Validation through transitive dependencies.
+For most applications, install the main `Relay.DependencyInjection` package. It provides the `AddRelay(...)` entry point and automatically brings in the default in-memory implementations of Dispatcher, Mapper, Validation, and Authorization through transitive dependencies.
 
 ```bash
 dotnet add package Relay.DependencyInjection
@@ -244,15 +309,17 @@ You do not need to install the other Relay packages separately when using the ma
 
 If you prefer to use individual Relay components without the main dependency injection package, install only the packages you need:
 
-| Package                              | Purpose                                        |
-| ------------------------------------ | ---------------------------------------------- |
-| `Relay.Dispatcher`                   | Dispatcher abstractions and core functionality |
-| `Relay.Dispatcher.Adapters.InMemory` | In-memory Dispatcher implementation            |
-| `Relay.Mapper`                       | Mapper abstractions and core functionality     |
-| `Relay.Mapper.Adapters.InMemory`     | In-memory Mapper implementation                |
-| `Relay.Validation`                   | Validation abstractions and core functionality |
-| `Relay.Validation.Adapters.InMemory` | In-memory Validation implementation            |
-| `Relay.FeatureBuilder.Abstractions`  | Shared feature-builder abstractions            |
+| Package                                 | Purpose                                           |
+| --------------------------------------- | ------------------------------------------------- |
+| `Relay.Dispatcher`                      | Dispatcher abstractions and core functionality    |
+| `Relay.Dispatcher.Adapters.InMemory`    | In-memory Dispatcher implementation               |
+| `Relay.Mapper`                          | Mapper abstractions and core functionality        |
+| `Relay.Mapper.Adapters.InMemory`        | In-memory Mapper implementation                   |
+| `Relay.Validation`                      | Validation abstractions and core functionality    |
+| `Relay.Validation.Adapters.InMemory`    | In-memory Validation implementation               |
+| `Relay.Authorization`                   | Authorization abstractions and core functionality |
+| `Relay.Authorization.Adapters.InMemory` | In-memory Authorization implementation            |
+| `Relay.FeatureBuilder.Abstractions`     | Shared feature-builder abstractions               |
 
 ## Usage
 
@@ -274,6 +341,8 @@ builder.Services
 The argument specifies assembly name fragments used by Relay for assembly discovery.
 
 Features can then be configured from the returned builder.
+
+See [Typical Configuration](#typical-configuration) for a complete example.
 
 ---
 
@@ -320,6 +389,7 @@ Current feature builders include:
 DispatcherRelayFeatureBuilder
 MapperRelayFeatureBuilder
 ValidationRelayFeatureBuilder
+AuthorizationRelayFeatureBuilder
 ```
 
 ---
@@ -337,16 +407,32 @@ IServiceCollection
        ▼
  RelayBuilder
        │
-       ├───────────────┐
-       │               │
-       ▼               ▼
- Dispatcher()       Mapper()
+       ├──────────────►  Dispatcher()
        │
-       ▼
- Validation()
+       ├──────────────►  Mapper()
+       │
+       ├──────────────►  Validation()
+       │
+       └──────────────►  Authorization()
 ```
 
 Each feature returns its own builder so that feature-specific configuration can be added.
+
+Every feature builder shares the same `IServiceCollection` and the same discovered assemblies, so the features can be chained in any order:
+
+```csharp
+services
+    .AddRelay("MyApplication")
+    .Dispatcher()
+    .UseInMemory()
+    .Mapper()
+    .UseInMemory()
+    .Validation()
+    .UseInMemory()
+    .Authorization()
+    .UseInMemory()
+    .Done();
+```
 
 ---
 
@@ -363,7 +449,7 @@ to discover runtime libraries.
 The assemblies are selected using the values passed to:
 
 ```csharp
-AddRelay(params string[] assembliesPrefix)
+AddRelay(params string[] assemblyNameFragments)
 ```
 
 For example:
@@ -386,7 +472,7 @@ IReadOnlyList<Assembly>
 
 and shared between the feature builders.
 
-This allows Dispatcher, Mapper and Validation to scan the same application assemblies.
+This allows Dispatcher, Mapper, Validation and Authorization to scan the same application assemblies.
 
 ---
 
@@ -545,6 +631,9 @@ Create handlers:
 public sealed class SendOrderNotificationHandler
     : INotificationHandler<OrderCreatedNotification>
 {
+    public InvocationMode InvocationMode
+        => InvocationMode.Sequential;
+
     public Task InvokeAsync(
         OrderCreatedNotification notification,
         CancellationToken cancellationToken)
@@ -562,6 +651,9 @@ Another handler can independently subscribe:
 public sealed class UpdateStatisticsHandler
     : INotificationHandler<OrderCreatedNotification>
 {
+    public InvocationMode InvocationMode
+        => InvocationMode.Sequential;
+
     public Task InvokeAsync(
         OrderCreatedNotification notification,
         CancellationToken cancellationToken)
@@ -606,6 +698,9 @@ Listener:
 public sealed class OrderCompletedListener
     : IEventListener<OrderCompletedEvent>
 {
+    public InvocationMode InvocationMode
+        => InvocationMode.Sequential;
+
     public Task InvokeAsync(
         OrderCompletedEvent raisedEvent,
         CancellationToken cancellationToken)
@@ -939,6 +1034,8 @@ Typical use cases include:
 * Error handling
 * Performance measurement
 
+Relay provides a dedicated [Authorization](#authorization) feature for authorizing requests. It can be plugged into the pipeline; see [Authorization Pipeline Behavior](#authorization-pipeline-behavior).
+
 ---
 
 # Pipeline Ordering
@@ -971,6 +1068,18 @@ Handler
 ```
 
 becomes a nested execution pipeline.
+
+The behaviors are wrapped in descending `Order`, so the behavior with the lowest `Order` is the outermost one. It runs first before the handler and last after it:
+
+```text
+Order 100   before
+Order 200   before
+Order 300   before
+Handler
+Order 300   after
+Order 200   after
+Order 100   after
+```
 
 Applications should define a consistent ordering convention for their behaviors.
 
@@ -1377,6 +1486,314 @@ Id
 
 ---
 
+# Authorization
+
+Relay provides a lightweight authorization abstraction.
+
+The authorizer contract is:
+
+```csharp
+public interface IAuthorizer<TRequest>
+    where TRequest : notnull
+{
+    Task<AuthorizationResult> AuthorizeAsync(
+        TRequest request,
+        CancellationToken cancellationToken);
+}
+```
+
+An authorizer contains the authorization logic for a single request type, such as a command or a query.
+
+It can therefore be implemented without coupling Relay to a specific authorization framework.
+
+The Authorization types live in:
+
+```text
+Relay.Authorization                     IAuthorizer<TRequest>
+                                        AuthorizationResult
+Relay.Authorization.Contracts           IAuthorizationResolver
+Relay.Authorization.Exceptions          AccessDeniedException
+```
+
+`Authorization()` and `UseInMemory()` are provided by `Relay.DependencyInjection`.
+
+Relay does not invoke authorizers automatically.
+
+The Dispatcher has no dependency on the Authorization feature, so the application decides where authorization runs:
+
+* Inside a handler
+* Inside an endpoint
+* Inside a pipeline behavior
+
+---
+
+# Authorization Resolver
+
+Relay resolves authorizers through:
+
+```csharp
+IAuthorizationResolver
+```
+
+The contract is:
+
+```csharp
+public interface IAuthorizationResolver
+{
+    IAuthorizer<TRequest> Resolve<TRequest>(
+        TRequest request)
+        where TRequest : notnull;
+}
+```
+
+The current in-memory adapter resolves authorizers through `IServiceProvider`.
+
+The request instance is only used to infer the generic request type.
+
+---
+
+# Authorizers
+
+Example:
+
+```csharp
+public sealed class CreateOrderAuthorizer
+    : IAuthorizer<CreateOrderCommand>
+{
+    private readonly IAccessChecker _accessChecker;
+
+    public CreateOrderAuthorizer(
+        IAccessChecker accessChecker)
+    {
+        _accessChecker = accessChecker;
+    }
+
+    public async Task<AuthorizationResult> AuthorizeAsync(
+        CreateOrderCommand command,
+        CancellationToken cancellationToken)
+    {
+        var hasAccess = await _accessChecker
+            .CanCreateOrderAsync(
+                command.CustomerId,
+                cancellationToken);
+
+        if (!hasAccess)
+        {
+            return AuthorizationResult.Failed(
+                nameof(CreateOrderCommand),
+                "You can only create orders for your own customer account.");
+        }
+
+        return AuthorizationResult.Success();
+    }
+}
+```
+
+`IAccessChecker` stands for any application service that knows about the current user, roles or permissions.
+
+Authorizers are registered as:
+
+```csharp
+ServiceLifetime.Scoped
+```
+
+so they can depend on scoped services.
+
+An authorizer can be resolved wherever it is needed, for example inside a handler:
+
+```csharp
+public sealed class CreateOrderCommandHandler
+    : ICommandHandler<CreateOrderCommand, Guid>
+{
+    private readonly IAuthorizationResolver _authorizationResolver;
+
+    public CreateOrderCommandHandler(
+        IAuthorizationResolver authorizationResolver)
+    {
+        _authorizationResolver = authorizationResolver;
+    }
+
+    public async Task<Guid> InvokeAsync(
+        CreateOrderCommand command,
+        CancellationToken cancellationToken)
+    {
+        var authorizer = _authorizationResolver.Resolve(command);
+
+        var authorizationResult = await authorizer.AuthorizeAsync(
+            command,
+            cancellationToken);
+
+        authorizationResult.ThrowOnFailure();
+
+        // Application logic
+
+        return Guid.CreateVersion7();
+    }
+}
+```
+
+---
+
+# AuthorizationResult
+
+The result is represented by:
+
+```csharp
+AuthorizationResult
+```
+
+A successful result:
+
+```csharp
+var result = AuthorizationResult.Success();
+```
+
+A failed result:
+
+```csharp
+var result = AuthorizationResult.Failed(
+    nameof(CreateOrderCommand),
+    "You can only create orders for your own customer account.");
+```
+
+The operation name is required.
+
+The error is optional. When it is `null` or empty, `AccessDeniedException.DefaultMessage` is used instead.
+
+The result exposes:
+
+```csharp
+bool HasAccess
+string OperationName
+AccessDeniedException Exception
+```
+
+`Exception` is `null` when access is granted.
+
+Authorization results can be converted into exceptions:
+
+```csharp
+result.ThrowOnFailure();
+```
+
+If access is granted, nothing happens.
+
+If access is denied, the associated `AccessDeniedException` is thrown.
+
+---
+
+# AccessDeniedException
+
+Relay defines:
+
+```csharp
+AccessDeniedException
+```
+
+which is thrown when access to a requested operation is denied.
+
+The exception message is:
+
+```text
+Access to the requested operation was denied.
+```
+
+The operation-specific error is stored in the exception's `Data` collection.
+
+For example:
+
+```text
+CreateOrderCommand
+    └── You can only create orders for your own customer account.
+```
+
+When no reason is provided, the default error is used:
+
+```text
+You do not have access to this resource.
+```
+
+The exception also exposes:
+
+```csharp
+int Code
+```
+
+which is the HTTP status code associated with the failure:
+
+```text
+403 Forbidden
+```
+
+It can be used by the presentation layer to map the failure to an HTTP response.
+
+---
+
+# Authorization Pipeline Behavior
+
+Authorization is a cross-cutting concern, so it fits naturally into the pipeline.
+
+A pipeline behavior can authorize a request before its handler is invoked:
+
+```csharp
+public sealed class AuthorizationBehavior<TRequest, TResponse>
+    : IPipelineBehavior<TRequest, TResponse>
+    where TRequest : notnull
+    where TResponse : notnull
+{
+    private readonly IAuthorizationResolver _authorizationResolver;
+
+    public AuthorizationBehavior(
+        IAuthorizationResolver authorizationResolver)
+    {
+        _authorizationResolver = authorizationResolver;
+    }
+
+    public int Order => 200;
+
+    public async Task<TResponse> Handle(
+        TRequest request,
+        Func<CancellationToken, Task<TResponse>> next,
+        IHandler handler,
+        CancellationToken cancellationToken)
+    {
+        var authorizer = _authorizationResolver.Resolve(request);
+
+        var authorizationResult = await authorizer.AuthorizeAsync(
+            request,
+            cancellationToken);
+
+        authorizationResult.ThrowOnFailure();
+
+        return await next(cancellationToken);
+    }
+}
+```
+
+The behavior is registered through `UsePipeline(...)` and depends on `IAuthorizationResolver`, so the Authorization feature must be configured as well:
+
+```csharp
+services
+    .AddRelay("MyApplication")
+    .Dispatcher()
+    .UseInMemory()
+    .UsePipeline(
+        typeof(AuthorizationBehavior<,>),
+        ServiceLifetime.Scoped)
+    .Authorization()
+    .UseInMemory()
+    .Done();
+```
+
+Choose `Order` relative to the other behaviors; see [Pipeline Ordering](#pipeline-ordering).
+
+Two details should be considered with the in-memory resolver:
+
+* It throws an `InvalidOperationException` when no authorizer is registered for the request type, so every dispatched request needs an authorizer. Requests without an authorizer need a custom `IAuthorizationResolver`; see [Custom Authorization](#custom-authorization).
+* `IPipelineBehavior<TRequest, TResponse>` applies to commands and queries. Notifications and events use `IPipelineBehavior<TRequest>`.
+
+---
+
 # Pagination
 
 Relay Dispatcher contracts include reusable pagination types.
@@ -1467,6 +1884,7 @@ The current feature methods are:
 .Dispatcher()
 .Mapper()
 .Validation()
+.Authorization()
 ```
 
 ---
@@ -1552,6 +1970,34 @@ services
 
 ---
 
+# Authorization Registration
+
+The Authorization builder provides:
+
+```csharp
+Use<T>(ServiceLifetime lifetime)
+```
+
+where `T` implements:
+
+```csharp
+IAuthorizationResolver
+```
+
+Example:
+
+```csharp
+services
+    .AddRelay("MyApplication")
+    .Authorization()
+    .Use<MyAuthorizationResolver>(
+        ServiceLifetime.Scoped);
+```
+
+When `Use<T>()` is called after `.Authorization().UseInMemory()`, it takes precedence as the resolved `IAuthorizationResolver`, while the authorizers discovered by `UseInMemory()` stay registered.
+
+---
+
 # In-Memory Adapters
 
 Relay currently provides in-memory adapters for:
@@ -1560,6 +2006,7 @@ Relay currently provides in-memory adapters for:
 Dispatcher
 Mapper
 Validation
+Authorization
 ```
 
 These adapters use:
@@ -1655,6 +2102,22 @@ ServiceLifetime.Scoped
 
 ---
 
+# Authorization In-Memory Adapter
+
+The in-memory Authorization adapter provides:
+
+```text
+InMemoryAuthorizationResolverAdapter
+```
+
+Authorizers are discovered from the configured assemblies and registered as:
+
+```csharp
+ServiceLifetime.Scoped
+```
+
+---
+
 # Typical Configuration
 
 A typical application can configure the available in-memory adapters through their feature extensions.
@@ -1689,6 +2152,17 @@ services
         "MyApplication",
         "MyDomain")
     .Validation()
+    .UseInMemory();
+```
+
+Authorization:
+
+```csharp
+services
+    .AddRelay(
+        "MyApplication",
+        "MyDomain")
+    .Authorization()
     .UseInMemory();
 ```
 
@@ -1727,6 +2201,12 @@ A custom validation implementation can provide:
 
 ```csharp
 IValidationResolver
+```
+
+A custom authorization implementation can provide:
+
+```csharp
+IAuthorizationResolver
 ```
 
 A custom mapper can implement:
@@ -1837,6 +2317,52 @@ This makes it possible to integrate another validation system while keeping appl
 
 ---
 
+# Custom Authorization
+
+A custom authorization resolver can implement:
+
+```csharp
+IAuthorizationResolver
+```
+
+For example, a resolver can treat requests without a registered authorizer as authorized instead of failing:
+
+```csharp
+public sealed class OptionalAuthorizationResolver
+    : IAuthorizationResolver
+{
+    private readonly IServiceProvider _serviceProvider;
+
+    public OptionalAuthorizationResolver(
+        IServiceProvider serviceProvider)
+    {
+        _serviceProvider = serviceProvider;
+    }
+
+    public IAuthorizer<TRequest>? Resolve<TRequest>(
+        TRequest request)
+        where TRequest : notnull
+    {
+        // Returns null when no authorizer is registered
+        // for the request type.
+
+        return _serviceProvider.GetService<IAuthorizer<TRequest>>();
+    }
+}
+```
+
+Register it through:
+
+```csharp
+.Authorization()
+.Use<OptionalAuthorizationResolver>(
+    ServiceLifetime.Scoped)
+```
+
+This makes it possible to integrate another authorization system while keeping application code dependent on Relay's abstraction.
+
+---
+
 # Error Handling
 
 Relay defines dedicated exceptions for infrastructure-level failures.
@@ -1852,6 +2378,10 @@ HandlerNotFoundException<TRequest,TResponse>
 ## OutboxStoreNotFoundException
 
 Thrown when an OutBox invocation is requested but no `IOutboxStore` is available.
+
+## AccessDeniedException
+
+Thrown when an authorization result failed and `ThrowOnFailure()` was called.
 
 Applications can handle these exceptions at their own boundary.
 
@@ -1917,7 +2447,7 @@ Infrastructure implementations live in adapter packages.
 
 ## 3. Feature Isolation
 
-Dispatcher, Mapper and Validation are independent features.
+Dispatcher, Mapper, Validation and Authorization are independent features.
 
 ## 4. Dependency Injection
 
@@ -1949,6 +2479,9 @@ The current source structure naturally maps to these packages:
 Relay.FeatureBuilder.Abstractions
 Relay.DependencyInjection
 
+Relay.Authorization
+Relay.Authorization.Adapters.InMemory
+
 Relay.Dispatcher
 Relay.Dispatcher.Adapters.InMemory
 
@@ -1962,16 +2495,16 @@ Relay.Validation.Adapters.InMemory
 The dependency direction is:
 
 ```text
-                 FeatureBuilder.Abstractions
-                           ▲
-                           │
-          ┌────────────────┼────────────────┐
-          │                │                │
-          │                │                │
-      Dispatcher         Mapper         Validation
-          ▲                ▲                ▲
-          │                │                │
-       Adapter          Adapter          Adapter
+                             FeatureBuilder.Abstractions
+                                          ▲
+                                          │
+          ┌────────────────────┬──────────┼─────────┬────────────────────┐
+          │                    │                    │                    │
+          │                    │                    │                    │
+     Dispatcher             Mapper             Validation          Authorization
+          ▲                    ▲                    ▲                    ▲
+          │                    │                    │                    │
+       Adapter              Adapter              Adapter              Adapter
 ```
 
 The adapters depend on their corresponding feature package.
@@ -2023,6 +2556,17 @@ The current implementation contains:
 * Expression-based property name extraction
 * Validator discovery
 * In-memory validation resolver
+
+### Authorization
+
+* `IAuthorizer<TRequest>`
+* `IAuthorizationResolver`
+* `AuthorizationResult`
+* `AccessDeniedException`
+* `ThrowOnFailure`
+* `403` status code mapping
+* Authorizer discovery
+* In-memory authorization resolver
 
 ### Infrastructure
 
@@ -2153,20 +2697,20 @@ Relay is a modular .NET application infrastructure library focused on reusable a
 Its current architecture is:
 
 ```text
-                         Relay
-                           │
-       ┌───────────────────┼───────────────────┐
-       │                   │                   │
-       ▼                   ▼                   ▼
- Dispatcher              Mapper            Validation
-       │                   │                   │
-       ▼                   ▼                   ▼
-   Commands            Mapping              Validators
-   Queries             Profiles
-   Notifications       Projection
-   Events
-   Pipelines
-   Outbox
+                                        Relay
+                                          │
+          ┌────────────────────┬──────────┼─────────┬────────────────────┐
+          │                    │                    │                    │
+          ▼                    ▼                    ▼                    ▼
+     Dispatcher             Mapper             Validation          Authorization
+          │                    │                    │                    │
+          ▼                    ▼                    ▼                    ▼
+      Commands              Mapping            Validators          Authorizers
+      Queries               Profiles
+      Notifications         Projection
+      Events
+      Pipelines
+      Outbox
 ```
 
 The infrastructure is adapter-oriented:
@@ -2187,4 +2731,4 @@ Adapter
 Infrastructure
 ```
 
-This makes Relay suitable as a reusable foundation for .NET applications that need CQRS, dispatching, mapping, validation and infrastructure abstractions without tightly coupling application code to a particular implementation.
+This makes Relay suitable as a reusable foundation for .NET applications that need CQRS, dispatching, mapping, validation, authorization and infrastructure abstractions without tightly coupling application code to a particular implementation.

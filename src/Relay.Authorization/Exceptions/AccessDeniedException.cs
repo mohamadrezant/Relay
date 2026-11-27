@@ -35,7 +35,7 @@ public sealed class AccessDeniedException : Exception
     /// Thrown when <paramref name="operationName"/> is <see langword="null"/>,
     /// empty, or consists only of whitespace characters.
     /// </exception>
-    public AccessDeniedException(string operationName, string? error)
+    public AccessDeniedException(string operationName, string error)
         : base("Access to the requested operation was denied.")
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operationName, nameof(operationName));

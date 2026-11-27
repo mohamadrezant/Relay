@@ -3,15 +3,15 @@
 	<PropertyGroup>
 		<Nullable>disable</Nullable>
 		<ImplicitUsings>enable</ImplicitUsings>
-		<TargetFramework>net10.0</TargetFramework>
 		<PackageId>Relay.DependencyInjection</PackageId>
-		<PackageTags>dispatcher;mediator;mapper;validation;dependency-injection</PackageTags>
+		<PackageTags>dispatcher;mediator;mapper;validation;authorization;authorizer;dependency-injection</PackageTags>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<ProjectReference Include="..\Relay.Mapper.Adapters.InMemory\Relay.Mapper.Adapters.InMemory.csproj" />
 		<ProjectReference Include="..\Relay.Dispatcher.Adapters.InMemory\Relay.Dispatcher.Adapters.InMemory.csproj" />
 		<ProjectReference Include="..\Relay.Validation.Adapters.InMemory\Relay.Validation.Adapters.InMemory.csproj" />
+		<ProjectReference Include="..\Relay.Authorization.Adapters.InMemory\Relay.Authorization.Adapters.InMemory.csproj" />
 
 		<ProjectReference Include="..\Relay.FeatureBuilder.Abstractions\Relay.FeatureBuilder.Abstractions.csproj" />
 	</ItemGroup>
