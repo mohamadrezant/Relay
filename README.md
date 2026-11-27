@@ -2720,17 +2720,50 @@ Failures that occur before the pipeline starts, such as a null request or a miss
 
 The request travels through the pipeline by reference, so in-place changes made by one component are visible to later behaviors and the handler.
 
-To keep the original request intact when calling a validator or a mapper, pass a copy instead of the request itself — for example inside a validation pipeline behavior:
+To keep the original request intact when calling a validator or a mapper, pass a copy instead of the request itself. Inside a generic pipeline behavior, `with` does not compile because `TRequest` is not statically known to be a record or struct — define an app-level copy contract and pattern-match on it:
 
 ```csharp
-var copy = command with { };
+// app-level contract (not part of Relay)
+public interface ICopyable<T>
+{
+    T Copy();
+}
 
-var validationResult = await _validationResolver
-    .Resolve(copy)
-    .ValidateAsync(copy, cancellationToken);
+public sealed class ValidationPipelineBehavior<TRequest, TResponse>(IValidator<TRequest> validator = null)
+    : IPipelineBehavior<TRequest, TResponse>
+    where TRequest : notnull
+{
+    private readonly IValidator<TRequest> _validator = validator;
+
+    public int Order => 100;
+
+    public async Task<TResponse> Handle(TRequest request, Func<CancellationToken, Task<TResponse>> next, IHandler handler, CancellationToken cancellationToken)
+    {
+        if (_validator is not null)
+        {
+            // the validator only ever sees a copy, so the pipeline keeps the original
+            var target = request is ICopyable<TRequest> copyable ? copyable.Copy() : request;
+
+            var validationResult = await _validator.ValidateAsync(target, cancellationToken);
+            validationResult.ThrowOnFailure();
+        }
+
+        return await next(cancellationToken);
+    }
+}
 ```
 
-The validator and mapper only ever see `copy`, so the pipeline and the handler keep observing the original request. `with` works on records; structs cannot be mutated through the pipeline by design. For mutable class requests, the type itself has to expose a way to copy it — Relay cannot clone types it does not know.
+Request types opt in by implementing the contract — a record is a one-liner:
+
+```csharp
+public sealed record CreateOrderCommand(string Name)
+    : ICopyable<CreateOrderCommand>, ICommand<CreateOrderResponse>
+{
+    public CreateOrderCommand Copy() => this with { };
+}
+```
+
+Requests that do not implement the contract keep the by-reference behavior. Structs cannot be mutated through the pipeline by design; for mutable class requests without the contract, Relay cannot clone types it does not know.
 
 ## Assembly scanning
 
