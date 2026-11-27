@@ -2716,6 +2716,22 @@ Applications should establish a consistent convention for assigning order values
 
 Failures that occur before the pipeline starts, such as a null request or a missing handler, are therefore thrown synchronously at the call site rather than deferred to the returned Task.
 
+## Request mutation
+
+The request travels through the pipeline by reference, so in-place changes made by one component are visible to later behaviors and the handler.
+
+To keep the original request intact when calling a validator or a mapper, pass a copy instead of the request itself — for example inside a validation pipeline behavior:
+
+```csharp
+var copy = command with { };
+
+var validationResult = await _validationResolver
+    .Resolve(copy)
+    .ValidateAsync(copy, cancellationToken);
+```
+
+The validator and mapper only ever see `copy`, so the pipeline and the handler keep observing the original request. `with` works on records; structs cannot be mutated through the pipeline by design. For mutable class requests, the type itself has to expose a way to copy it — Relay cannot clone types it does not know.
+
 ## Assembly scanning
 
 The current assembly discovery mechanism uses runtime library names and case-insensitive substring matching.
