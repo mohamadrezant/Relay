@@ -13,7 +13,7 @@
 		<PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
 
 		<PackageId>$(MSBuildProjectName)</PackageId>
-		<Version Condition="'$(Version)' == ''">1.0.0</Version>
+		<Version Condition="'$(Version)' == ''">1.1.0</Version>
 
 		<Description>A modular .NET library providing Dispatcher, Mapper, Validation, and Authorization features.</Description>
 
