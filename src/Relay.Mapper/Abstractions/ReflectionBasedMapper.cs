@@ -1,4 +1,5 @@
 ﻿using System.Collections;
+using System.Collections.Concurrent;
 using System.Linq.Expressions;
 using Relay.Mapper.Contracts;
 
@@ -11,9 +12,14 @@ namespace Relay.Mapper.Abstractions;
 /// <remarks>
 /// This mapper supports mapping single objects and collections, as well as projecting
 /// <see cref="IQueryable"/> instances using mapping expressions.
+///
+/// Mapping expressions are compiled once per source and destination pair and the
+/// compiled delegates are reused by subsequent mappings.
 /// </remarks>
 public abstract class ReflectionBasedMapper : IMapper
 {
+    private readonly ConcurrentDictionary<(Type Source, Type Destination), Func<object, object>> _compiledProfiles = [];
+
     /// <summary>
     /// Maps a source object to the specified destination type.
     /// </summary>
@@ -65,20 +71,9 @@ public abstract class ReflectionBasedMapper : IMapper
             throw new InvalidOperationException($"Mapping profile or expression is null for {sourceType.Name} -> {typeof(TDestination).Name}");
         }
 
-        var expressionType = profile.Expression.GetType();
+        var mapItem = GetCompiledProfile(sourceType, typeof(TDestination), profile.Expression);
 
-        var compileMethod = expressionType.GetMethod(nameof(Expression<>.Compile), Type.EmptyTypes)
-            ?? throw new InvalidOperationException("Compile method not found");
-
-        var compiledDelegate = compileMethod.Invoke(profile.Expression, null)
-            ?? throw new InvalidOperationException("Compile returned null");
-
-        var result = compiledDelegate
-            .GetType()
-            .GetMethod(nameof(Func<>.Invoke))
-            ?.Invoke(compiledDelegate, [source]);
-
-        return result as TDestination;
+        return mapItem(source) as TDestination;
     }
 
     /// <summary>
@@ -111,27 +106,55 @@ public abstract class ReflectionBasedMapper : IMapper
             throw new InvalidOperationException($"Mapping profile not found for {sourceElementType.Name} -> {destinationElementType.Name}");
         }
 
-        var expressionType = profile.Expression.GetType();
-
-        var compileMethod = expressionType.GetMethod(nameof(Expression<>.Compile), Type.EmptyTypes)
-            ?? throw new InvalidOperationException("Compile method not found");
-
-        var compiledDelegate = compileMethod.Invoke(profile.Expression, null)
-            ?? throw new InvalidOperationException("Compile returned null");
+        var mapItem = GetCompiledProfile(sourceElementType, destinationElementType, profile.Expression);
 
         var resultList = new List<object>();
 
         foreach (var item in sourceCollection)
         {
-            var mappedItem = compiledDelegate
-                .GetType()
-                .GetMethod(nameof(Func<>.Invoke))
-                ?.Invoke(compiledDelegate, [item]);
-
-            resultList.Add(mappedItem);
+            resultList.Add(mapItem(item));
         }
 
         return ConvertToTargetCollection<TDestination>(resultList, destinationElementType);
+    }
+
+    /// <summary>
+    /// Returns a cached object-to-object wrapper of the mapping expression for the specified
+    /// type pair, compiling it on first use.
+    /// </summary>
+    /// <param name="sourceType">The runtime source type.</param>
+    /// <param name="destinationType">The destination type.</param>
+    /// <param name="expression">The mapping expression of the resolved profile.</param>
+    /// <returns>A delegate that maps a boxed source object to a boxed destination object.</returns>
+    private Func<object, object> GetCompiledProfile(Type sourceType, Type destinationType, Expression expression)
+        => _compiledProfiles.GetOrAdd(
+            (sourceType, destinationType),
+            static (key, expression) => CompileProfile(key.Source, expression),
+            expression);
+
+    /// <summary>
+    /// Wraps the strongly typed mapping expression into an object-to-object delegate.
+    /// </summary>
+    /// <param name="sourceType">The runtime source type.</param>
+    /// <param name="expression">The mapping expression to wrap.</param>
+    /// <returns>A compiled delegate that maps a boxed source object to a boxed destination object.</returns>
+    private static Func<object, object> CompileProfile(Type sourceType, Expression expression)
+    {
+        // compile the strongly typed lambda first: a LambdaExpression constant inside Invoke
+        // would be compiled again on every invocation
+        var compiledLambda = ((LambdaExpression)expression).Compile();
+
+        var parameter = Expression.Parameter(typeof(object));
+
+        return Expression
+            .Lambda<Func<object, object>>(
+                Expression.Convert(
+                    Expression.Invoke(
+                        Expression.Constant(compiledLambda),
+                        Expression.Convert(parameter, sourceType)),
+                    typeof(object)),
+                parameter)
+            .Compile();
     }
 
     /// <summary>
@@ -242,15 +265,12 @@ public abstract class ReflectionBasedMapper : IMapper
     {
         var listType = typeof(List<>).MakeGenericType(elementType);
 
-        var list = Activator.CreateInstance(listType)
+        var list = (IList)Activator.CreateInstance(listType)
             ?? throw new InvalidOperationException($"Unable to create collection of type {listType.Name}");
-
-        var addMethod = listType.GetMethod(nameof(IList.Add))
-            ?? throw new InvalidOperationException($"Add method not found on {listType.Name}");
 
         foreach (var item in items)
         {
-            addMethod.Invoke(list, [item]);
+            list.Add(item);
         }
 
         return list as TDestination;
@@ -273,6 +293,8 @@ public abstract class ReflectionBasedMapper : IMapper
 
         var addMethod = hashSetType.GetMethod(nameof(ISet<>.Add))
             ?? throw new InvalidOperationException($"Add method not found on {hashSetType.Name}");
+
+        // shortcut: HashSet<T> exposes no non-generic Add, so items still go through reflection; upgrade to a compiled add wrapper if this shows up in a profile
 
         foreach (var item in items)
         {

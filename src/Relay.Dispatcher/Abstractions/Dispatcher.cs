@@ -16,7 +16,7 @@ public abstract class Dispatcher : IDispatcher
     /// <returns>The result produced by the query handler.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="query"/> is <see langword="null"/>.</exception>
     /// <exception cref="HandlerNotFoundException{TQuery,TResult}">Thrown when no handler is found for the query.</exception>
-    public async Task<TResult> SendQueryAsync<TQuery, TResult>(TQuery query, CancellationToken cancellationToken)
+    public Task<TResult> SendQueryAsync<TQuery, TResult>(TQuery query, CancellationToken cancellationToken)
         where TQuery : IQuery<TResult>
         where TResult : notnull
     {
@@ -25,7 +25,7 @@ public abstract class Dispatcher : IDispatcher
         var handler = FindQueryHandler<TQuery, TResult>()
             ?? throw new HandlerNotFoundException<TQuery, TResult>();
 
-        return await InvokePipeline(query, (ctx) => handler.InvokeAsync(query, ctx), handler, cancellationToken);
+        return InvokePipeline(query, (ctx) => handler.InvokeAsync(query, ctx), handler, cancellationToken);
     }
 
     /// <summary>
@@ -38,7 +38,7 @@ public abstract class Dispatcher : IDispatcher
     /// <returns>The response produced by the command handler.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="command"/> is <see langword="null"/>.</exception>
     /// <exception cref="HandlerNotFoundException{TCommand,TResponse}">Thrown when no handler is found for the command.</exception>
-    public async Task<TResponse> SendCommandAsync<TCommand, TResponse>(TCommand command, CancellationToken cancellationToken)
+    public Task<TResponse> SendCommandAsync<TCommand, TResponse>(TCommand command, CancellationToken cancellationToken)
         where TCommand : ICommand<TResponse>
         where TResponse : notnull
     {
@@ -47,7 +47,7 @@ public abstract class Dispatcher : IDispatcher
         var handler = FindCommandHandler<TCommand, TResponse>()
             ?? throw new HandlerNotFoundException<TCommand, TResponse>();
 
-        return await InvokePipeline(command, (ctx) => handler.InvokeAsync(command, ctx), handler, cancellationToken);
+        return InvokePipeline(command, (ctx) => handler.InvokeAsync(command, ctx), handler, cancellationToken);
     }
 
     /// <summary>
@@ -182,7 +182,7 @@ public abstract class Dispatcher : IDispatcher
     /// <param name="handler">The handler associated with the request.</param>
     /// <param name="cancellationToken">The cancellation token for the operation.</param>
     /// <returns>The response produced by the composed pipeline.</returns>
-    private async Task<TResponse> InvokePipeline<TRequest, TResponse>(TRequest request, Func<CancellationToken, Task<TResponse>> handlerDelegate, IHandler handler, CancellationToken cancellationToken)
+    private Task<TResponse> InvokePipeline<TRequest, TResponse>(TRequest request, Func<CancellationToken, Task<TResponse>> handlerDelegate, IHandler handler, CancellationToken cancellationToken)
     {
         var behaviors = FindPipelineBehaviors<TRequest, TResponse>()
             .OrderByDescending(b => b.Order);
@@ -195,7 +195,7 @@ public abstract class Dispatcher : IDispatcher
             next = (ct) => behavior.Handle(request, nextCopy, handler, ct);
         }
 
-        return await next(cancellationToken);
+        return next(cancellationToken);
     }
 
     /// <summary>
@@ -207,7 +207,7 @@ public abstract class Dispatcher : IDispatcher
     /// <param name="handlerDelegate">The delegate that invokes the underlying handler.</param>
     /// <param name="handler">The handler associated with the request.</param>
     /// <param name="cancellationToken">The cancellation token for the operation.</param>
-    private async Task InvokePipeline<TRequest>(TRequest request, Func<CancellationToken, Task> handlerDelegate, IHandler handler, CancellationToken cancellationToken)
+    private Task InvokePipeline<TRequest>(TRequest request, Func<CancellationToken, Task> handlerDelegate, IHandler handler, CancellationToken cancellationToken)
         where TRequest : notnull
     {
         var behaviors = FindPipelineBehaviors<TRequest>()
@@ -221,7 +221,7 @@ public abstract class Dispatcher : IDispatcher
             next = (ct) => behavior.Handle(request, nextCopy, handler, ct);
         }
 
-        await next(cancellationToken);
+        return next(cancellationToken);
     }
 
     /// <summary>
@@ -230,14 +230,14 @@ public abstract class Dispatcher : IDispatcher
     /// <typeparam name="T">The type of the Outbox payload.</typeparam>
     /// <param name="payload">The payload to store in the Outbox.</param>
     /// <param name="cancellationToken">The cancellation token for the operation.</param>
-    private async Task PushToOutBoxAsync<T>(T payload, CancellationToken cancellationToken)
+    private Task PushToOutBoxAsync<T>(T payload, CancellationToken cancellationToken)
         where T : notnull
     {
         var context = OutboxContext.Create(payload);
 
         var outboxStore = FindRequiredOutboxStore();
 
-        await outboxStore?.PushAsync(context, cancellationToken);
+        return outboxStore?.PushAsync(context, cancellationToken);
     }
 
 

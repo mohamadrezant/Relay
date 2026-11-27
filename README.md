@@ -1177,7 +1177,7 @@ The mapper:
 
 1. Resolves the mapping profile.
 2. Creates the mapping expression.
-3. Compiles the expression.
+3. Compiles the expression once per mapping profile instance and caches the compiled delegate.
 4. Executes it against the source.
 
 ---
@@ -1227,6 +1227,8 @@ IMappingProfile<Order, OrderDto>
 ```
 
 and executes its expression.
+
+The mapping expression is compiled once per source and destination pair and cached; the compiled delegate is reused for subsequent mappings.
 
 ---
 
@@ -2625,6 +2627,12 @@ Those concerns belong to the Outbox implementation.
 Pipeline behavior ordering is controlled by `Order`.
 
 Applications should establish a consistent convention for assigning order values.
+
+## Dispatcher execution
+
+`SendQueryAsync` and `SendCommandAsync` return the pipeline task directly without wrapping it in an extra async layer.
+
+Failures that occur before the pipeline starts, such as a null request or a missing handler, are therefore thrown synchronously at the call site rather than deferred to the returned Task.
 
 ## Assembly scanning
 

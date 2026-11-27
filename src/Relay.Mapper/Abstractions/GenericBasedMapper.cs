@@ -4,6 +4,10 @@
 /// Provides a base implementation for mapping objects from a source type
 /// to a destination type using a strongly typed <see cref="IMappingProfile{TSource, TDestination}"/>.
 /// </summary>
+/// <remarks>
+/// The mapping expression is compiled once per mapping profile instance and the compiled
+/// delegate is reused by subsequent mappings.
+/// </remarks>
 /// <typeparam name="TSource">
 /// The source type to be mapped.
 /// </typeparam>
@@ -14,6 +18,8 @@ public abstract class GenericBasedMapper<TSource, TDestination> : IMapper<TSourc
     where TSource : class
     where TDestination : class
 {
+    private volatile CompiledProfile _compiledProfile;
+
     /// <summary>
     /// Maps a single source object to a destination object.
     /// </summary>
@@ -31,9 +37,7 @@ public abstract class GenericBasedMapper<TSource, TDestination> : IMapper<TSourc
 
         var profile = FindMappingProfile();
 
-        var compiledProfile = profile.CreateProfile().Compile();
-
-        return compiledProfile(source);
+        return GetCompiledProfile(profile)(source);
     }
 
     /// <summary>
@@ -78,6 +82,35 @@ public abstract class GenericBasedMapper<TSource, TDestination> : IMapper<TSourc
 
         return query.Select(profileExpression);
     }
+
+    /// <summary>
+    /// Returns the compiled mapping delegate for the specified profile, compiling and
+    /// caching it on first use.
+    /// </summary>
+    /// <param name="profile">
+    /// The mapping profile to compile.
+    /// </param>
+    /// <returns>
+    /// The compiled mapping delegate of the profile.
+    /// </returns>
+    private Func<TSource, TDestination> GetCompiledProfile(IMappingProfile<TSource, TDestination> profile)
+    {
+        var compiled = _compiledProfile;
+
+        if (compiled is not null && ReferenceEquals(compiled.Profile, profile))
+            return compiled.Map;
+
+        var created = new CompiledProfile(profile, profile.CreateProfile().Compile());
+
+        _compiledProfile = created;
+
+        return created.Map;
+    }
+
+    /// <summary>
+    /// Holds the mapping profile a compiled delegate was created from.
+    /// </summary>
+    private sealed record CompiledProfile(IMappingProfile<TSource, TDestination> Profile, Func<TSource, TDestination> Map);
 
     /// <summary>
     /// Finds the mapping profile responsible for mapping

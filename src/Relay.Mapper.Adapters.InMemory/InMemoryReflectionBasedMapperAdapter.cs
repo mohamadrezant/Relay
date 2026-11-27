@@ -1,4 +1,8 @@
-﻿namespace Relay.Mapper.Adapters.InMemory;
+﻿using System.Collections.Concurrent;
+using Microsoft.Extensions.DependencyInjection;
+using Relay.Mapper.Contracts;
+
+namespace Relay.Mapper.Adapters.InMemory;
 
 /// <summary>
 /// Provides an in-memory adapter for resolving mapping profiles dynamically
@@ -8,6 +12,7 @@ internal sealed class InMemoryReflectionBasedMapperAdapter(IServiceProvider serv
     : ReflectionBasedMapper, IMapper
 {
     private readonly IServiceProvider _serviceProvider = serviceProvider;
+    private readonly ConcurrentDictionary<(Type Source, Type Destination), MappingProfileInfo> _profiles = [];
 
     /// <summary>
     /// Resolves the mapping profile for the specified source and destination types,
@@ -25,6 +30,9 @@ internal sealed class InMemoryReflectionBasedMapperAdapter(IServiceProvider serv
     /// </exception>
     protected override MappingProfileInfo FindMappingProfile(Type sourceType, Type destinationType)
     {
+        if (_profiles.TryGetValue((sourceType, destinationType), out var cached))
+            return cached;
+
         var profileName = $"{typeof(IMappingProfile<,>).Name}<{sourceType.Name}, {destinationType.Name}>";
 
         var profileTypes = typeof(IMappingProfile<,>).MakeGenericType(sourceType, destinationType);
@@ -46,6 +54,11 @@ internal sealed class InMemoryReflectionBasedMapperAdapter(IServiceProvider serv
         if (methodInfo.Invoke(profile, null) is not Expression expression)
             throw new InvalidOperationException($"{createProfileMethodName} method did not return an Expression for {profileName}");
 
-        return new MappingProfileInfo(sourceType, destinationType, expression);
+        // shortcut: the resolved profile is cached for the adapter lifetime; re-resolve per call if profile registrations must change at runtime
+        var info = new MappingProfileInfo(sourceType, destinationType, expression);
+
+        _profiles.TryAdd((sourceType, destinationType), info);
+
+        return info;
     }
 }

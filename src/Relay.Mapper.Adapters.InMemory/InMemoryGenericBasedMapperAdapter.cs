@@ -12,6 +12,7 @@ internal sealed class InMemoryGenericBasedMapperAdapter<TSource, TDestination>(I
     where TDestination : class
 {
     private readonly IServiceProvider _serviceProvider = serviceProvider;
+    private IMappingProfile<TSource, TDestination> _profile;
 
     /// <summary>
     /// Resolves the single registered mapping profile for the configured source and destination types.
@@ -25,6 +26,9 @@ internal sealed class InMemoryGenericBasedMapperAdapter<TSource, TDestination>(I
     /// </exception>
     protected override IMappingProfile<TSource, TDestination> FindMappingProfile()
     {
+        if (_profile is not null)
+            return _profile;
+
         var profileName = $"{typeof(IMappingProfile<,>).Name}<{typeof(TSource).Name}, {typeof(TDestination).Name}>";
 
         var profiles = _serviceProvider.GetServices<IMappingProfile<TSource, TDestination>>() ?? [];
@@ -35,6 +39,7 @@ internal sealed class InMemoryGenericBasedMapperAdapter<TSource, TDestination>(I
         if (profiles.Count() != 1)
             throw new InvalidOperationException($"More than one profile {profileName}");
 
-        return profiles.FirstOrDefault();
+        // shortcut: the profile is resolved once for the adapter lifetime; re-resolve per call if profile registrations must change at runtime
+        return _profile = profiles.First();
     }
 }
