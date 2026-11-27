@@ -21,6 +21,22 @@ The solution is organized into feature abstractions, core libraries, infrastruct
 
 Treat the checked-in solution and project files as the source of truth. Do not assume that every capability has a separate project, or infer project responsibilities and dependency directions from names alone.
 
+## Non-Obvious Facts (verified against source)
+
+Read these before making changes; each one cost real investigation to establish:
+
+- The solution file is `Relay.slnx`. Its `/src/Authorization|Dispatcher|Mapper|Validation/` entries are solution folders only; physically every project sits directly under `src/<ProjectName>/`.
+- There are no test projects in the repository. Verification for a code change is `dotnet build` (all projects, both TFMs); for doc changes, compilation of extracted examples if the doc shows code.
+- Every feature exposes its builder entry point (`Dispatcher()`, `Mapper()`, `Validation()`) in a `DependencyInjection.cs` inside the feature's own project, using namespace `Relay.DependencyInjection` under an explicit `#pragma warning disable IDE0130`. The Authorization feature currently has NO such entry point (`.Authorization()` does not compile). Do not document it as existing; if the user asks for it, follow the Validation `DependencyInjection.cs` pattern.
+- Relay never invokes authorizers itself. `Relay.Dispatcher` has no reference to `Relay.Authorization`; authorization happens inside handlers or via a user-written pipeline behavior that resolves `IAuthorizationResolver`.
+- `INotificationHandler<T>` and `IEventListener<T>` inherit `IParallelHandler`, so any concrete handler MUST implement `InvocationMode`. Examples without it do not compile.
+- Pipeline behaviors are composed with `.OrderByDescending(b => b.Order)`: the LOWEST `Order` is the outermost behavior (runs first before the handler, last after it). `IPipelineBehavior<T, TResponse>` applies to commands/queries; notifications/events use `IPipelineBehavior<T>`.
+- In-memory adapters and their `UseInMemory()` extensions: the adapters themselves are `internal sealed`; the `UseInMemory()` extension methods (namespace `Relay.DependencyInjection`) live in the adapter projects and do the assembly scanning (handlers/validators/authorizers → Scoped, mapping profiles → Singleton).
+- The default `InMemory*ResolverAdapter` for Validation and Authorization resolves via `IServiceProvider`; the Authorization one throws on a missing authorizer (`GetRequiredService`), the Validation one returns null (`GetService`). Do not "fix" this asymmetry silently.
+- `README.md` is packed into every NuGet package (`Directory.Build.props` sets `PackageReadmeFile` and the icon). README changes are package-visible content.
+- `Assembly.Load` + case-insensitive `Contains` matching on `DependencyContext.Default.RuntimeLibraries` drives all assembly discovery; the strings passed to `AddRelay(...)` are name fragments, not prefixes.
+- Local `bin/`/`obj/` folders exist and are gitignored; do not treat their contents as source of truth for anything.
+
 ## Framework and Build Configuration
 
 - The repository's root `Directory.Build.props` is the central location for shared build and NuGet package properties.
@@ -68,9 +84,10 @@ Keep every task narrowly scoped. Minimize repository exploration, file reads, to
 
 ## Tests and Verification
 
-- For documentation-only changes, do not run a build or tests unless requested or needed to validate generated documentation.
+- There are no test projects. For a focused code change, verify with `dotnet build` of the affected projects (or the whole solution when the change is cross-cutting); `Directory.Build.props` targets `net10.0;net11.0`, so builds must pass for both.
 - For a focused code change, run the narrowest relevant test project or verification command available.
 - Do not run every test project or build the entire repository for a localized change unless the change has cross-project impact or the user requests it.
+- Do not search for hidden test infrastructure; there is none.
 - If project references, shared build properties, package metadata, or public contracts change, broaden verification only as far as those changes require.
 - The solution file may not include every artifact or test project. Check the relevant project file or solution membership before claiming that a solution build/test covers all projects.
 - Report exactly what was verified. Never claim tests or builds passed if they were not run.
