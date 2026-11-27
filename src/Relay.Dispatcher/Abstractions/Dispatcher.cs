@@ -25,7 +25,13 @@ public abstract class Dispatcher : IDispatcher
         var handler = FindQueryHandler<TQuery, TResult>()
             ?? throw new HandlerNotFoundException<TQuery, TResult>();
 
-        return InvokePipeline(query, (ctx) => handler.InvokeAsync(query, ctx), handler, cancellationToken);
+        var behaviors = FindPipelineBehaviors<TQuery, TResult>();
+
+        // fast path: no behaviors — call the handler without building the pipeline
+        if (behaviors is IPipelineBehavior<TQuery, TResult>[] { Length: 0 })
+            return handler.InvokeAsync(query, cancellationToken);
+
+        return InvokePipeline(query, (ctx) => handler.InvokeAsync(query, ctx), handler, behaviors, cancellationToken);
     }
 
     /// <summary>
@@ -47,7 +53,13 @@ public abstract class Dispatcher : IDispatcher
         var handler = FindCommandHandler<TCommand, TResponse>()
             ?? throw new HandlerNotFoundException<TCommand, TResponse>();
 
-        return InvokePipeline(command, (ctx) => handler.InvokeAsync(command, ctx), handler, cancellationToken);
+        var behaviors = FindPipelineBehaviors<TCommand, TResponse>();
+
+        // fast path: no behaviors — call the handler without building the pipeline
+        if (behaviors is IPipelineBehavior<TCommand, TResponse>[] { Length: 0 })
+            return handler.InvokeAsync(command, cancellationToken);
+
+        return InvokePipeline(command, (ctx) => handler.InvokeAsync(command, ctx), handler, behaviors, cancellationToken);
     }
 
     /// <summary>
@@ -66,15 +78,19 @@ public abstract class Dispatcher : IDispatcher
 
         var handlers = FindNotificationHandlers<TNotification>();
 
+        var behaviors = FindPipelineBehaviors<TNotification>();
+
+        // fast path: no behaviors — invoke handlers without building the pipeline
+        var hasBehaviors = behaviors is not IPipelineBehavior<TNotification>[] { Length: 0 };
+
         var sequentialHandlers = handlers
             .Where(l => l.InvocationMode == InvocationMode.Sequential);
 
         foreach (var handler in sequentialHandlers)
         {
-            await InvokePipeline(notification,
-                (ctx) => handler.InvokeAsync(notification, ctx),
-                handler,
-                cancellationToken);
+            await (hasBehaviors
+                ? InvokePipeline(notification, (ctx) => handler.InvokeAsync(notification, ctx), handler, behaviors, cancellationToken)
+                : handler.InvokeAsync(notification, cancellationToken));
         }
 
 
@@ -85,10 +101,9 @@ public abstract class Dispatcher : IDispatcher
         {
             try
             {
-                await InvokePipeline(notification,
-                    ctx => handler.InvokeAsync(notification, ctx),
-                    handler,
-                    cancellationToken);
+                await (hasBehaviors
+                    ? InvokePipeline(notification, (ctx) => handler.InvokeAsync(notification, ctx), handler, behaviors, cancellationToken)
+                    : handler.InvokeAsync(notification, cancellationToken));
             }
             // log and rollback will be apply in behaviors
             catch
@@ -123,6 +138,11 @@ public abstract class Dispatcher : IDispatcher
 
         var listeners = FindEventListeners<TEvent>();
 
+        var behaviors = FindPipelineBehaviors<TEvent>();
+
+        // fast path: no behaviors — invoke listeners without building the pipeline
+        var hasBehaviors = behaviors is not IPipelineBehavior<TEvent>[] { Length: 0 };
+
         var sequentialListeners = listeners
             .Where(l => l.InvocationMode == InvocationMode.Sequential);
 
@@ -130,10 +150,9 @@ public abstract class Dispatcher : IDispatcher
         {
             try
             {
-                await InvokePipeline(raisedEvent,
-                    (ctx) => listener.InvokeAsync(raisedEvent, ctx),
-                    listener,
-                    cancellationToken);
+                await (hasBehaviors
+                    ? InvokePipeline(raisedEvent, (ctx) => listener.InvokeAsync(raisedEvent, ctx), listener, behaviors, cancellationToken)
+                    : listener.InvokeAsync(raisedEvent, cancellationToken));
             }
             catch
             {
@@ -149,10 +168,9 @@ public abstract class Dispatcher : IDispatcher
         {
             try
             {
-                await InvokePipeline(raisedEvent,
-                    ctx => listener.InvokeAsync(raisedEvent, ctx),
-                    listener,
-                    cancellationToken);
+                await (hasBehaviors
+                    ? InvokePipeline(raisedEvent, (ctx) => listener.InvokeAsync(raisedEvent, ctx), listener, behaviors, cancellationToken)
+                    : listener.InvokeAsync(raisedEvent, cancellationToken));
             }
             // log and rollback will be apply in behaviors
             catch
@@ -180,16 +198,16 @@ public abstract class Dispatcher : IDispatcher
     /// <param name="request">The request being processed.</param>
     /// <param name="handlerDelegate">The delegate that invokes the underlying handler.</param>
     /// <param name="handler">The handler associated with the request.</param>
+    /// <param name="behaviors">The pipeline behaviors resolved for the request type.</param>
     /// <param name="cancellationToken">The cancellation token for the operation.</param>
     /// <returns>The response produced by the composed pipeline.</returns>
-    private Task<TResponse> InvokePipeline<TRequest, TResponse>(TRequest request, Func<CancellationToken, Task<TResponse>> handlerDelegate, IHandler handler, CancellationToken cancellationToken)
+    private Task<TResponse> InvokePipeline<TRequest, TResponse>(TRequest request, Func<CancellationToken, Task<TResponse>> handlerDelegate, IHandler handler, IEnumerable<IPipelineBehavior<TRequest, TResponse>> behaviors, CancellationToken cancellationToken)
+        where TRequest : notnull
+        where TResponse : notnull
     {
-        var behaviors = FindPipelineBehaviors<TRequest, TResponse>()
-            .OrderByDescending(b => b.Order);
-
         var next = handlerDelegate;
 
-        foreach (var behavior in behaviors)
+        foreach (var behavior in behaviors.OrderByDescending(b => b.Order))
         {
             var nextCopy = next;
             next = (ct) => behavior.Handle(request, nextCopy, handler, ct);
@@ -207,15 +225,17 @@ public abstract class Dispatcher : IDispatcher
     /// <param name="handlerDelegate">The delegate that invokes the underlying handler.</param>
     /// <param name="handler">The handler associated with the request.</param>
     /// <param name="cancellationToken">The cancellation token for the operation.</param>
-    private Task InvokePipeline<TRequest>(TRequest request, Func<CancellationToken, Task> handlerDelegate, IHandler handler, CancellationToken cancellationToken)
+    /// <param name="request">The request being processed.</param>
+    /// <param name="handlerDelegate">The delegate that invokes the underlying handler.</param>
+    /// <param name="handler">The handler associated with the request.</param>
+    /// <param name="behaviors">The pipeline behaviors resolved for the request type.</param>
+    /// <param name="cancellationToken">The cancellation token for the operation.</param>
+    private Task InvokePipeline<TRequest>(TRequest request, Func<CancellationToken, Task> handlerDelegate, IHandler handler, IEnumerable<IPipelineBehavior<TRequest>> behaviors, CancellationToken cancellationToken)
         where TRequest : notnull
     {
-        var behaviors = FindPipelineBehaviors<TRequest>()
-            .OrderByDescending(b => b.Order);
-
         var next = handlerDelegate;
 
-        foreach (var behavior in behaviors)
+        foreach (var behavior in behaviors.OrderByDescending(b => b.Order))
         {
             var nextCopy = next;
             next = (ct) => behavior.Handle(request, nextCopy, handler, ct);

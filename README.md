@@ -96,6 +96,7 @@ Relay is designed around a simple idea:
 * [Error Handling](#error-handling)
 * [CQRS Model](#cqrs-model)
 * [Design Principles](#design-principles)
+* [Comparison](#comparison)
 * [Package Structure](#package-structure)
 * [Current Status](#current-status)
 * [Roadmap](#roadmap)
@@ -2470,6 +2471,87 @@ Application operations use asynchronous APIs and accept `CancellationToken`.
 ## 8. Extensibility
 
 The main infrastructure components can be replaced with custom implementations.
+
+---
+
+# Comparison
+
+Relay compared with calling handlers, validators, and mappers directly (without any dispatcher), and with the common `MediatR` + `FluentValidation` + `AutoMapper` stack.
+
+## Direct calls (no dispatcher)
+
+Handlers, validators, and mappers can be invoked directly as plain methods:
+
+* The compiler verifies every call; wiring mistakes surface at compile time, not at runtime.
+* No abstraction, resolution, or pipeline overhead at call time; this is the fastest option.
+* Debugging steps straight into the handler.
+
+The cost shows up in structure, not performance:
+
+* Cross-cutting concerns such as validation, authorization, logging, and transactions must be invoked manually at every call site and can be forgotten.
+* Callers must reference concrete handler types, which couples the presentation layer to application-layer internals.
+* Adding a shared concern (for example logging for every command) means touching every caller.
+
+## MediatR + FluentValidation + AutoMapper
+
+The widely used combination:
+
+* `ISender`/`IPublisher` decouple callers from handlers; notifications, events, and pipeline behaviors are mature and battle-tested.
+* FluentValidation offers a rich rule DSL with cascade modes and localized messages.
+* AutoMapper offers convention-based mapping with extensive member configuration.
+* The largest community, documentation, and third-party integrations.
+
+The costs:
+
+* Three packages with different APIs, release cycles, and version alignment to keep in sync.
+* MediatR and AutoMapper have adopted a commercial licensing model for commercial use; FluentValidation remains open source.
+* Handler resolution, validator discovery, and profile construction run through reflection at runtime, and wiring mistakes surface at runtime.
+
+## Relay
+
+* One entry point: `Relay.DependencyInjection` brings Dispatcher, Mapper, Validation, and Authorization with the default in-memory implementations through transitive dependencies.
+* Cross-cutting concerns are pipeline behaviors with an explicit `Order`; notifications and events support sequential, parallel, and OutBox invocation modes; Outbox and pagination contracts are included.
+* Mapping profiles are expression trees compiled once per profile instance and cached, and the same expression drives `ProjectTo` for `IQueryable` projection.
+* The dispatcher returns the pipeline task directly with no extra async layer.
+* MIT licensed.
+
+The trade-offs:
+
+* A much smaller community and ecosystem than the MediatR stack.
+* The validation and mapping contracts are deliberately minimal; FluentValidation's rule DSL and AutoMapper's member configuration are more expressive.
+* Like the MediatR stack, handler resolution runs through the DI container at runtime, so wiring mistakes surface at runtime, not at compile time.
+
+## Performance
+
+Rough measurements on a single machine (.NET 10, Release build, single thread, warm `Stopwatch` loops with auto-tuned iteration counts). Treat them as orders of magnitude, not certified microbenchmarks. The competitor numbers use the last open-source releases: MediatR 12.5.0, AutoMapper 14.0.0, and FluentValidation 12.2.0.
+
+| Scenario (happy path)          | Direct call     | MediatR / AutoMapper / FluentValidation | Relay              |
+| ------------------------------ | --------------- | --------------------------------------- | ------------------ |
+| Dispatch one command (no behaviors) | 16 ns / 72 B   | 217 ns / 225 B (MediatR)             | 103 ns / 104 B     |
+| Map one object                 | –               | 202 ns / 32 B (AutoMapper)              | 22 ns / 32 B       |
+| Map a 1,000-item list          | –               | ~26 µs / 48.6 KB (AutoMapper)           | ~73 µs / 32 KB     |
+| Validate one valid object      | –               | 542 ns / 632 B (FluentValidation)       | 45 ns / 112 B      |
+
+What the numbers say:
+
+* A direct call is always the fastest option; any mediator adds a per-call constant on top.
+* With no behaviors configured, Relay skips pipeline construction entirely and invokes the handler directly (~104 ns per dispatch in this test). The same fast path applies to notifications and events, where behaviors are resolved once per publish/raise instead of once per handler. When behaviors are configured, the pipeline is rebuilt per dispatch.
+* Mapping a single object is where Relay's compiled-and-cached expression shines; for large lists AutoMapper's typed list path is faster, while Relay allocates less.
+* FluentValidation's rule engine costs more per validation than Relay's minimal validator contract, in exchange for a far more expressive DSL.
+
+## Summary
+
+|                                        | Direct calls             | MediatR + FluentValidation + AutoMapper                        | Relay                                     |
+| -------------------------------------- | ------------------------ | -------------------------------------------------------------- | ----------------------------------------- |
+| Packages to reference                  | none                     | three                                                          | one (`Relay.DependencyInjection`)         |
+| Wiring checked                         | at compile time          | at runtime                                                     | at runtime                                |
+| Cross-cutting pipeline                 | manual, per call site    | pipeline behaviors                                             | pipeline behaviors with `Order`           |
+| Validation                             | manual method calls      | FluentValidation rule DSL                                      | `IValidator<T>` + resolver                |
+| Object mapping                         | manual method calls      | AutoMapper profiles                                            | expression profiles, compiled once        |
+| `IQueryable` projection                | manual                   | `ProjectTo` (AutoMapper)                                       | `ProjectTo` from the same profile         |
+| Notifications / events                 | manual                   | built in                                                       | built in (sequential / parallel / OutBox) |
+| Outbox                                 | manual                   | requires an external solution                                  | built in contract                         |
+| License                                | –                        | MediatR and AutoMapper commercial for commercial use           | MIT                                       |
 
 ---
 
