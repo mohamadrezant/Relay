@@ -2132,7 +2132,7 @@ Limits worth knowing:
 * An assembly that implements Relay contracts without the analyzer keeps using runtime scanning; both paths produce the same registrations.
 * Assembly discovery itself still uses `DependencyContext` and `Assembly.Load`.
 
-The packed analyzer is verified from the outside by `benchmarks/Relay.PackageSmokeTest`. That project has no project reference: it restores `Relay.DependencyInjection` 1.1.1 from `artifacts/packages` into a dedicated folder and fails unless the analyzer shipped in the `.nupkg` generated `Relay.Generated.RelayRegistrations` in the consuming assembly, `AddRelay` applied the generated descriptors, and the dispatcher, validator, and mapper resolve through them:
+The packed analyzer is verified from the outside by `benchmarks/Relay.PackageSmokeTest`. That project has no project reference: it restores `Relay.DependencyInjection` at the version from `Directory.Build.props` from `artifacts/packages` into a dedicated folder, cleared before every restore and fails unless the analyzer shipped in the `.nupkg` generated `Relay.Generated.RelayRegistrations` in the consuming assembly, `AddRelay` applied the generated descriptors, and the dispatcher, validator, and mapper resolve through them:
 
 ```bash
 dotnet pack Relay.slnx -c Release -o artifacts/packages
