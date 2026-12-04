@@ -26,7 +26,7 @@
 	<!-- NuGet reuses an already-extracted package for a version it restored before, so a stale cache
 	     would let this harness pass without installing the freshly packed .nupkg. Clear the cache before
 	     restore, so every run proves the version sitting in artifacts/packages. -->
-	<Target Name="ClearRelayPackageCache" BeforeTargets="Restore;_GenerateRestoreProjectSpec">
+	<Target Name="ClearRelayPackageCache" BeforeTargets="Restore">
 		<Message Importance="high" Text="Clearing the package cache: $(RestorePackagesPath)" />
 		<RemoveDir Directories="$(RestorePackagesPath)" />
 	</Target>

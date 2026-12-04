@@ -105,10 +105,11 @@ Keep every task narrowly scoped. Minimize repository exploration, file reads, to
 - Before changing package metadata, inspect the root `Directory.Build.props` and the relevant project file; avoid duplicating centrally managed properties.
 - Keep README and package metadata consistent when a package capability or public API is intentionally added or removed.
 - Do not change package versions merely because code or documentation changed unless the user asks for a version update.
+- `scripts/publish.sh` packs and pushes the Relay packages to nuget.org in dependency order; it reads the version from `Directory.Build.props` (or its first argument) and requires `NUGET_API_KEY`, so it pushes nothing without that variable. Publishing changes remote state, so run it only when the user asks to publish.
 
 ### Verifying a version bump
 
-NuGet reuses an already-extracted package for a version it restored before, so re-running the smoke test for a version that is already in `artifacts/package-cache` would pass without installing the freshly repacked `.nupkg`. `Relay.PackageSmokeTest` avoids that by clearing `artifacts/package-cache` in its own `ClearRelayPackageCache` target before restore (hooked to `Restore`/`_GenerateRestoreProjectSpec`), so every run installs the version sitting in `artifacts/packages`. For every version change:
+NuGet reuses an already-extracted package for a version it restored before, so re-running the smoke test for a version that is already in `artifacts/package-cache` would pass without installing the freshly repacked `.nupkg`. `Relay.PackageSmokeTest` avoids that by clearing `artifacts/package-cache` in its own `ClearRelayPackageCache` target before restore (hooked to the public `Restore` target), so every run installs the version sitting in `artifacts/packages`. For every version change:
 
 1. Edit `<Version>` in the root `Directory.Build.props`; it is the only source of the package version, and `Relay.PackageSmokeTest.csproj` consumes it as `$(Version)` and compiles it into `AssemblyMetadata` for the harness.
 2. `dotnet pack Relay.slnx -c Release -o artifacts/packages`.
