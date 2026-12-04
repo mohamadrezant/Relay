@@ -12,6 +12,13 @@
 		<ProjectReference Include="..\Relay.Dispatcher.Adapters.InMemory\Relay.Dispatcher.Adapters.InMemory.csproj" />
 		<ProjectReference Include="..\Relay.Validation.Adapters.InMemory\Relay.Validation.Adapters.InMemory.csproj" />
 		<ProjectReference Include="..\Relay.Authorization.Adapters.InMemory\Relay.Authorization.Adapters.InMemory.csproj" />
+		<ProjectReference Include="..\Relay.SourceGenerator\Relay.SourceGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all" />
+
+		<!-- ship the compile-time registration generator to package consumers -->
+		<None Include="..\Relay.SourceGenerator\bin\$(Configuration)\netstandard2.0\Relay.SourceGenerator.dll"
+			  Pack="true"
+			  PackagePath="analyzers/dotnet/cs"
+			  Visible="false" />
 
 		<ProjectReference Include="..\Relay.FeatureBuilder.Abstractions\Relay.FeatureBuilder.Abstractions.csproj" />
 	</ItemGroup>

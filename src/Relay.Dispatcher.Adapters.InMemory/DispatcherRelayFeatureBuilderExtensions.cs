@@ -40,11 +40,16 @@ public static class DispatcherRelayFeatureBuilderExtensions
     /// </summary>
     /// <param name="featureBuilder">The Dispatcher feature builder to configure.</param>
     /// <returns>The configured <see cref="DispatcherRelayFeatureBuilder"/> instance.</returns>
+    /// <remarks>
+    /// Assemblies that published source-generated registrations are skipped, because their
+    /// handlers are already registered by the generated code.
+    /// </remarks>
     private static DispatcherRelayFeatureBuilder AddHandlersWithScopedLifetime(this DispatcherRelayFeatureBuilder featureBuilder)
     {
         var handlerInterfaces = new Type[] { typeof(ICommandHandler<,>), typeof(IEventListener<>), typeof(INotificationHandler<>), typeof(IQueryHandler<,>) };
 
         var registrations = featureBuilder.Assemblies
+            .Where(assembly => !featureBuilder.SourceGeneratedAssemblies.Contains(assembly))
             .SelectMany(static assembly => assembly.GetTypes())
             .Where(static type =>
                 type is { IsClass: true, IsAbstract: false } &&

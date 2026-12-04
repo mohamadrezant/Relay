@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<!-- overrides the shared TargetFrameworks from Directory.Build.props -->
+		<TargetFrameworks>net10.0</TargetFrameworks>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<IsPackable>false</IsPackable>
+		<AssemblyName>Relay.PackageSmokeTest</AssemblyName>
+		<!-- restore into a dedicated folder, so every run installs Relay from the packed .nupkg -->
+		<RestorePackagesPath>$(MSBuildThisFileDirectory)..\..\artifacts\package-cache\</RestorePackagesPath>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- Directory.Build.props owns the version, so a bump does not break the install -->
+		<PackageReference Include="Relay.DependencyInjection" Version="$(Version)" />
+		<PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.12" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- Program.cs reads the restored version from here instead of hard-coding it -->
+		<AssemblyMetadata Include="RelayPackageVersion" Value="$(Version)" />
+	</ItemGroup>
+
+</Project>

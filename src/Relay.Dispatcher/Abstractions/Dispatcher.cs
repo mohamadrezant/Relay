@@ -28,10 +28,16 @@ public abstract class Dispatcher : IDispatcher
         var behaviors = FindPipelineBehaviors<TQuery, TResult>();
 
         // fast path: no behaviors — call the handler without building the pipeline
-        if (behaviors is IPipelineBehavior<TQuery, TResult>[] { Length: 0 })
+        if (behaviors.Count == 0)
             return handler.InvokeAsync(query, cancellationToken);
 
-        return InvokePipeline(query, (ctx) => handler.InvokeAsync(query, ctx), handler, behaviors, cancellationToken);
+        return InvokePipeline(
+            query,
+            handler,
+            behaviors,
+            static (request, handler, cancellationToken) =>
+                ((IQueryHandler<TQuery, TResult>)handler).InvokeAsync(request, cancellationToken),
+            cancellationToken);
     }
 
     /// <summary>
@@ -56,10 +62,16 @@ public abstract class Dispatcher : IDispatcher
         var behaviors = FindPipelineBehaviors<TCommand, TResponse>();
 
         // fast path: no behaviors — call the handler without building the pipeline
-        if (behaviors is IPipelineBehavior<TCommand, TResponse>[] { Length: 0 })
+        if (behaviors.Count == 0)
             return handler.InvokeAsync(command, cancellationToken);
 
-        return InvokePipeline(command, (ctx) => handler.InvokeAsync(command, ctx), handler, behaviors, cancellationToken);
+        return InvokePipeline(
+            command,
+            handler,
+            behaviors,
+            static (request, handler, cancellationToken) =>
+                ((ICommandHandler<TCommand, TResponse>)handler).InvokeAsync(request, cancellationToken),
+            cancellationToken);
     }
 
     /// <summary>
@@ -81,7 +93,14 @@ public abstract class Dispatcher : IDispatcher
         var behaviors = FindPipelineBehaviors<TNotification>();
 
         // fast path: no behaviors — invoke handlers without building the pipeline
-        var hasBehaviors = behaviors is not IPipelineBehavior<TNotification>[] { Length: 0 };
+        var hasBehaviors = behaviors.Count > 0;
+
+        var pipeline = hasBehaviors
+            ? GetPipeline(
+                behaviors,
+                static (request, handler, cancellationToken) =>
+                    ((INotificationHandler<TNotification>)handler).InvokeAsync(request, cancellationToken))
+            : null;
 
         var sequentialHandlers = handlers
             .Where(l => l.InvocationMode == InvocationMode.Sequential);
@@ -89,7 +108,7 @@ public abstract class Dispatcher : IDispatcher
         foreach (var handler in sequentialHandlers)
         {
             await (hasBehaviors
-                ? InvokePipeline(notification, (ctx) => handler.InvokeAsync(notification, ctx), handler, behaviors, cancellationToken)
+                ? pipeline!(notification, handler, cancellationToken)
                 : handler.InvokeAsync(notification, cancellationToken));
         }
 
@@ -102,7 +121,7 @@ public abstract class Dispatcher : IDispatcher
             try
             {
                 await (hasBehaviors
-                    ? InvokePipeline(notification, (ctx) => handler.InvokeAsync(notification, ctx), handler, behaviors, cancellationToken)
+                    ? pipeline!(notification, handler, cancellationToken)
                     : handler.InvokeAsync(notification, cancellationToken));
             }
             // log and rollback will be apply in behaviors
@@ -141,7 +160,14 @@ public abstract class Dispatcher : IDispatcher
         var behaviors = FindPipelineBehaviors<TEvent>();
 
         // fast path: no behaviors — invoke listeners without building the pipeline
-        var hasBehaviors = behaviors is not IPipelineBehavior<TEvent>[] { Length: 0 };
+        var hasBehaviors = behaviors.Count > 0;
+
+        var pipeline = hasBehaviors
+            ? GetPipeline(
+                behaviors,
+                static (request, handler, cancellationToken) =>
+                    ((IEventListener<TEvent>)handler).InvokeAsync(request, cancellationToken))
+            : null;
 
         var sequentialListeners = listeners
             .Where(l => l.InvocationMode == InvocationMode.Sequential);
@@ -151,7 +177,7 @@ public abstract class Dispatcher : IDispatcher
             try
             {
                 await (hasBehaviors
-                    ? InvokePipeline(raisedEvent, (ctx) => listener.InvokeAsync(raisedEvent, ctx), listener, behaviors, cancellationToken)
+                    ? pipeline!(raisedEvent, listener, cancellationToken)
                     : listener.InvokeAsync(raisedEvent, cancellationToken));
             }
             catch
@@ -169,7 +195,7 @@ public abstract class Dispatcher : IDispatcher
             try
             {
                 await (hasBehaviors
-                    ? InvokePipeline(raisedEvent, (ctx) => listener.InvokeAsync(raisedEvent, ctx), listener, behaviors, cancellationToken)
+                    ? pipeline!(raisedEvent, listener, cancellationToken)
                     : listener.InvokeAsync(raisedEvent, cancellationToken));
             }
             // log and rollback will be apply in behaviors
@@ -190,58 +216,132 @@ public abstract class Dispatcher : IDispatcher
     }
 
     /// <summary>
-    /// Builds and executes the request/response pipeline by composing registered behaviors
-    /// around the specified handler delegate.
+    /// Resolves the pipeline delegate for the specified request/response behaviors, preferring a cached
+    /// composition provided by the implementation and falling back to building the composition per dispatch.
     /// </summary>
     /// <typeparam name="TRequest">The type of the request.</typeparam>
     /// <typeparam name="TResponse">The type of the response.</typeparam>
-    /// <param name="request">The request being processed.</param>
-    /// <param name="handlerDelegate">The delegate that invokes the underlying handler.</param>
-    /// <param name="handler">The handler associated with the request.</param>
     /// <param name="behaviors">The pipeline behaviors resolved for the request type.</param>
-    /// <param name="cancellationToken">The cancellation token for the operation.</param>
-    /// <returns>The response produced by the composed pipeline.</returns>
-    private Task<TResponse> InvokePipeline<TRequest, TResponse>(TRequest request, Func<CancellationToken, Task<TResponse>> handlerDelegate, IHandler handler, IEnumerable<IPipelineBehavior<TRequest, TResponse>> behaviors, CancellationToken cancellationToken)
+    /// <param name="handlerDelegate">A non-capturing delegate that invokes the underlying handler.</param>
+    /// <returns>A delegate that runs the composed pipeline for a given request and handler.</returns>
+    private Task<TResponse> InvokePipeline<TRequest, TResponse>(TRequest request, IHandler handler, IReadOnlyList<IPipelineBehavior<TRequest, TResponse>> behaviors, Func<TRequest, IHandler, CancellationToken, Task<TResponse>> handlerDelegate, CancellationToken cancellationToken)
         where TRequest : notnull
         where TResponse : notnull
     {
-        var next = handlerDelegate;
+        var pipeline = FindCachedPipeline(behaviors, handlerDelegate)
+            ?? BuildPipeline(behaviors, handlerDelegate);
 
-        foreach (var behavior in behaviors.OrderByDescending(b => b.Order))
-        {
-            var nextCopy = next;
-            next = (ct) => behavior.Handle(request, nextCopy, handler, ct);
-        }
-
-        return next(cancellationToken);
+        return pipeline(request, handler, cancellationToken);
     }
 
     /// <summary>
-    /// Builds and executes the request-only pipeline by composing registered behaviors
-    /// around the specified handler delegate.
+    /// Resolves the pipeline delegate for the specified request-only behaviors, preferring a cached
+    /// composition provided by the implementation and falling back to building the composition per publish/raise.
     /// </summary>
     /// <typeparam name="TRequest">The type of the request.</typeparam>
-    /// <param name="request">The request being processed.</param>
-    /// <param name="handlerDelegate">The delegate that invokes the underlying handler.</param>
-    /// <param name="handler">The handler associated with the request.</param>
-    /// <param name="cancellationToken">The cancellation token for the operation.</param>
-    /// <param name="request">The request being processed.</param>
-    /// <param name="handlerDelegate">The delegate that invokes the underlying handler.</param>
-    /// <param name="handler">The handler associated with the request.</param>
     /// <param name="behaviors">The pipeline behaviors resolved for the request type.</param>
-    /// <param name="cancellationToken">The cancellation token for the operation.</param>
-    private Task InvokePipeline<TRequest>(TRequest request, Func<CancellationToken, Task> handlerDelegate, IHandler handler, IEnumerable<IPipelineBehavior<TRequest>> behaviors, CancellationToken cancellationToken)
+    /// <param name="handlerDelegate">A non-capturing delegate that invokes the underlying handler.</param>
+    /// <returns>A delegate that runs the composed pipeline for a given request and handler.</returns>
+    private Func<TRequest, IHandler, CancellationToken, Task> GetPipeline<TRequest>(IReadOnlyList<IPipelineBehavior<TRequest>> behaviors, Func<TRequest, IHandler, CancellationToken, Task> handlerDelegate)
         where TRequest : notnull
     {
+        return FindCachedPipeline(behaviors, handlerDelegate)
+            ?? BuildPipeline(behaviors, handlerDelegate);
+    }
+
+    /// <summary>
+    /// Returns a cached pipeline composition for the specified request/response behaviors,
+    /// or <see langword="null"/> when the implementation does not cache pipeline compositions.
+    /// </summary>
+    /// <remarks>
+    /// The base implementation always returns <see langword="null"/>, so the pipeline is composed
+    /// per dispatch. Implementations may cache the composition once per request type and reuse it,
+    /// passing the request and handler as arguments at invocation time. A cached composition captures
+    /// the behaviors resolved for the first dispatch of that type, so it is only valid while
+    /// <see cref="FindPipelineBehaviors{TRequest,TResponse}"/> keeps returning the same behavior list
+    /// for the type.
+    /// </remarks>
+    /// <typeparam name="TRequest">The type of the request.</typeparam>
+    /// <typeparam name="TResponse">The type of the response.</typeparam>
+    /// <param name="behaviors">The pipeline behaviors resolved for the request type.</param>
+    /// <param name="handlerDelegate">A non-capturing delegate that invokes the underlying handler.</param>
+    /// <returns>The cached pipeline composition, or <see langword="null"/> when no composition is cached.</returns>
+    protected virtual Func<TRequest, IHandler, CancellationToken, Task<TResponse>> FindCachedPipeline<TRequest, TResponse>(IReadOnlyList<IPipelineBehavior<TRequest, TResponse>> behaviors, Func<TRequest, IHandler, CancellationToken, Task<TResponse>> handlerDelegate)
+        where TRequest : notnull
+        where TResponse : notnull
+    {
+        return null;
+    }
+
+    /// <summary>
+    /// Returns a cached pipeline composition for the specified request-only behaviors,
+    /// or <see langword="null"/> when the implementation does not cache pipeline compositions.
+    /// </summary>
+    /// <remarks>
+    /// The base implementation always returns <see langword="null"/>, so the pipeline is composed
+    /// per publish/raise. Implementations may cache the composition once per request type and reuse it,
+    /// passing the request and handler as arguments at invocation time. A cached composition captures
+    /// the behaviors resolved for the first publish/raise of that type, so it is only valid while
+    /// <see cref="FindPipelineBehaviors{TRequest}"/> keeps returning the same behavior list for the type.
+    /// </remarks>
+    /// <typeparam name="TRequest">The type of the request.</typeparam>
+    /// <param name="behaviors">The pipeline behaviors resolved for the request type.</param>
+    /// <param name="handlerDelegate">A non-capturing delegate that invokes the underlying handler.</param>
+    /// <returns>The cached pipeline composition, or <see langword="null"/> when no composition is cached.</returns>
+    protected virtual Func<TRequest, IHandler, CancellationToken, Task> FindCachedPipeline<TRequest>(IReadOnlyList<IPipelineBehavior<TRequest>> behaviors, Func<TRequest, IHandler, CancellationToken, Task> handlerDelegate)
+        where TRequest : notnull
+    {
+        return null;
+    }
+
+    /// <summary>
+    /// Composes the request/response pipeline by wrapping the handler delegate in the registered behaviors.
+    /// </summary>
+    /// <typeparam name="TRequest">The type of the request.</typeparam>
+    /// <typeparam name="TResponse">The type of the response.</typeparam>
+    /// <param name="behaviors">The pipeline behaviors resolved for the request type, ordered by ascending <see cref="IPipelineBehavior.Order"/> (the lowest Order becomes the outermost behavior).</param>
+    /// <param name="handlerDelegate">A non-capturing delegate that invokes the underlying handler.</param>
+    /// <returns>A delegate that runs the composed pipeline for a given request and handler.</returns>
+    protected static Func<TRequest, IHandler, CancellationToken, Task<TResponse>> BuildPipeline<TRequest, TResponse>(IReadOnlyList<IPipelineBehavior<TRequest, TResponse>> behaviors, Func<TRequest, IHandler, CancellationToken, Task<TResponse>> handlerDelegate)
+        where TRequest : notnull
+        where TResponse : notnull
+    {
+        // the behavior with the highest Order is wrapped first, so the lowest Order ends up outermost
         var next = handlerDelegate;
 
-        foreach (var behavior in behaviors.OrderByDescending(b => b.Order))
+        for (var i = behaviors.Count - 1; i >= 0; i--)
         {
+            var behavior = behaviors[i];
             var nextCopy = next;
-            next = (ct) => behavior.Handle(request, nextCopy, handler, ct);
+            next = (request, handler, cancellationToken) =>
+                behavior.Handle(request, ct => nextCopy(request, handler, ct), handler, cancellationToken);
         }
 
-        return next(cancellationToken);
+        return next;
+    }
+
+    /// <summary>
+    /// Composes the request-only pipeline by wrapping the handler delegate in the registered behaviors.
+    /// </summary>
+    /// <typeparam name="TRequest">The type of the request.</typeparam>
+    /// <param name="behaviors">The pipeline behaviors resolved for the request type, ordered by ascending <see cref="IPipelineBehavior.Order"/> (the lowest Order becomes the outermost behavior).</param>
+    /// <param name="handlerDelegate">A non-capturing delegate that invokes the underlying handler.</param>
+    /// <returns>A delegate that runs the composed pipeline for a given request and handler.</returns>
+    protected static Func<TRequest, IHandler, CancellationToken, Task> BuildPipeline<TRequest>(IReadOnlyList<IPipelineBehavior<TRequest>> behaviors, Func<TRequest, IHandler, CancellationToken, Task> handlerDelegate)
+        where TRequest : notnull
+    {
+        // the behavior with the highest Order is wrapped first, so the lowest Order ends up outermost
+        var next = handlerDelegate;
+
+        for (var i = behaviors.Count - 1; i >= 0; i--)
+        {
+            var behavior = behaviors[i];
+            var nextCopy = next;
+            next = (request, handler, cancellationToken) =>
+                behavior.Handle(request, ct => nextCopy(request, handler, ct), handler, cancellationToken);
+        }
+
+        return next;
     }
 
     /// <summary>
@@ -290,13 +390,23 @@ public abstract class Dispatcher : IDispatcher
     /// <summary>
     /// Resolves all request-only pipeline behaviors registered for the specified request type.
     /// </summary>
-    protected abstract IEnumerable<IPipelineBehavior<TRequest>> FindPipelineBehaviors<TRequest>()
+    /// <remarks>
+    /// The result is resolved once and cached per request type in implementations that cache
+    /// their pipeline compositions, so it must return the same behaviors for a given type
+    /// within a single dispatcher lifetime.
+    /// </remarks>
+    protected abstract IReadOnlyList<IPipelineBehavior<TRequest>> FindPipelineBehaviors<TRequest>()
         where TRequest : notnull;
 
     /// <summary>
     /// Resolves all request/response pipeline behaviors registered for the specified request and response types.
     /// </summary>
-    protected abstract IEnumerable<IPipelineBehavior<TRequest, TResponse>> FindPipelineBehaviors<TRequest, TResponse>()
+    /// <remarks>
+    /// The result is resolved once and cached per request and response type in implementations that
+    /// cache their pipeline compositions, so it must return the same behaviors for a given type pair
+    /// within a single dispatcher lifetime.
+    /// </remarks>
+    protected abstract IReadOnlyList<IPipelineBehavior<TRequest, TResponse>> FindPipelineBehaviors<TRequest, TResponse>()
         where TRequest : notnull
         where TResponse : notnull;
 

@@ -33,6 +33,8 @@ public abstract class RelayFeatureBuilder
         Services = overrides.Services;
 
         Assemblies = overrides.Assemblies;
+
+        SourceGeneratedAssemblies = overrides.SourceGeneratedAssemblies;
     }
 
     /// <summary>
@@ -56,6 +58,10 @@ public abstract class RelayFeatureBuilder
         Services = services;
 
         Assemblies = [.. LoadAssemblies(assemblyNameFragments)];
+
+        // loading the assemblies runs their module initializers, so generated registrations
+        // published for these assemblies are applied here and are not scanned at runtime
+        SourceGeneratedAssemblies = RelayRegistrationRegistry.Apply(services, Assemblies);
     }
 
     /// <summary>
@@ -79,6 +85,20 @@ public abstract class RelayFeatureBuilder
     /// such as command handlers, query handlers, validators, and mapping profiles.
     /// </remarks>
     public IReadOnlyList<Assembly> Assemblies { get; }
+
+    /// <summary>
+    /// Gets the assemblies whose implementations were registered from source-generated code.
+    /// </summary>
+    /// <value>
+    /// The assemblies that published generated registrations during construction.
+    /// </value>
+    /// <remarks>
+    /// Adapters skip these assemblies when scanning for implementations, because their
+    /// handlers, validators, authorizers, profiles, and pipeline behaviors are already registered.
+    /// Assemblies that were not built with <c>Relay.SourceGenerator</c> are not part of this set
+    /// and keep using runtime discovery.
+    /// </remarks>
+    public IReadOnlySet<Assembly> SourceGeneratedAssemblies { get; }
 
     /// <summary>
     /// Loads application assemblies from the runtime dependency context.

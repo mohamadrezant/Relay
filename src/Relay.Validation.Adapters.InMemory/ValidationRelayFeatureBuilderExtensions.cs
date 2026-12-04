@@ -64,12 +64,15 @@ public static class ValidationRelayFeatureBuilderExtensions
     ///
     /// Each discovered validator is registered using its corresponding
     /// closed generic validator interface and its implementation type.
+    /// Assemblies that published source-generated registrations are skipped, because their
+    /// validators are already registered by the generated code.
     /// </remarks>
     private static ValidationRelayFeatureBuilder AddValidatorWithScopedLifetime(this ValidationRelayFeatureBuilder featureBuilder)
     {
         var validatorInterfaces = typeof(IValidator<>);
 
         var registrations = featureBuilder.Assemblies
+            .Where(assembly => !featureBuilder.SourceGeneratedAssemblies.Contains(assembly))
             .SelectMany(static assembly => assembly.GetTypes())
             .Where(static type =>
                 type is { IsClass: true, IsAbstract: false } &&

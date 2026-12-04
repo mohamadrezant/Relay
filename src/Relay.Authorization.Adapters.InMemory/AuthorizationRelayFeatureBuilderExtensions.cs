@@ -64,12 +64,15 @@ public static class AuthorizationRelayFeatureBuilderExtensions
     ///
     /// Each discovered authorizer is registered using its corresponding
     /// closed generic authorizer interface and its implementation type.
+    /// Assemblies that published source-generated registrations are skipped, because their
+    /// authorizers are already registered by the generated code.
     /// </remarks>
     private static AuthorizationRelayFeatureBuilder AddAuthorizersWithScopedLifetime(this AuthorizationRelayFeatureBuilder featureBuilder)
     {
         var authorizerInterface = typeof(IAuthorizer<>);
 
         var registrations = featureBuilder.Assemblies
+            .Where(assembly => !featureBuilder.SourceGeneratedAssemblies.Contains(assembly))
             .SelectMany(static assembly => assembly.GetTypes())
             .Where(static type =>
                 type is { IsClass: true, IsAbstract: false } &&

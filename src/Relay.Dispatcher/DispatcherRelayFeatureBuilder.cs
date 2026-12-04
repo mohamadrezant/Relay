@@ -27,7 +27,9 @@ public sealed class DispatcherRelayFeatureBuilder(RelayFeatureBuilder overrides)
     /// <summary>
     /// Registers the specified pipeline behavior implementation with the configured service lifetime.
     /// Determines whether the implementation handles requests with or without a response and registers
-    /// it against the corresponding open generic pipeline behavior interface.
+    /// it against the corresponding pipeline behavior interface. Generic behavior definitions are
+    /// registered against the open generic interface; closed behavior types are registered against
+    /// each closed pipeline behavior interface they implement.
     /// </summary>
     /// <param name="pipelineType">The pipeline behavior implementation type.</param>
     /// <param name="lifetime">The service lifetime used to register the pipeline behavior.</param>
@@ -42,17 +44,29 @@ public sealed class DispatcherRelayFeatureBuilder(RelayFeatureBuilder overrides)
         var pipelineInterfaces = pipelineType
             .GetInterfaces()
             .Where(@interface => @interface.IsGenericType)
-            .Select(@interface => @interface.GetGenericTypeDefinition());
+            .ToArray();
 
-        if (pipelineInterfaces.Contains(typeof(IPipelineBehavior<>)))
+        var isRegistered = false;
+
+        foreach (var @interface in pipelineInterfaces)
         {
-            Services.Add(new(typeof(IPipelineBehavior<>), pipelineType, lifetime));
+            var definition = @interface.GetGenericTypeDefinition();
+
+            if (definition != typeof(IPipelineBehavior<>) &&
+                definition != typeof(IPipelineBehavior<,>))
+            {
+                continue;
+            }
+
+            // Open generic behavior definitions register against the open generic interface;
+            // closed behavior types must register against their closed interfaces, since an open
+            // generic service type cannot be resolved with a closed implementation.
+            Services.Add(new(@interface.IsGenericTypeDefinition ? definition : @interface, pipelineType, lifetime));
+
+            isRegistered = true;
         }
-        else if (pipelineInterfaces.Contains(typeof(IPipelineBehavior<,>)))
-        {
-            Services.Add(new(typeof(IPipelineBehavior<,>), pipelineType, lifetime));
-        }
-        else
+
+        if (!isRegistered)
         {
             throw new ArgumentException($"Type '{pipelineType.FullName}' must implement '{nameof(IPipelineBehavior<>)}<>' or '{nameof(IPipelineBehavior<,>)}<,>'.", nameof(pipelineType));
         }

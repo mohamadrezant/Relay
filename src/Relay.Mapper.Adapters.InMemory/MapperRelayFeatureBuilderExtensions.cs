@@ -34,11 +34,16 @@ public static class MapperRelayFeatureBuilderExtensions
     /// </summary>
     /// <param name="featureBuilder">The Mapper feature builder to configure.</param>
     /// <returns>The configured <see cref="MapperRelayFeatureBuilder"/> instance.</returns>
+    /// <remarks>
+    /// Assemblies that published source-generated registrations are skipped, because their
+    /// mapping profiles are already registered by the generated code.
+    /// </remarks>
     private static MapperRelayFeatureBuilder AddMappingProfileWithSingletonLifetime(this MapperRelayFeatureBuilder featureBuilder)
     {
         var mappingProfileInterfaces = typeof(IMappingProfile<,>);
 
         var registrations = featureBuilder.Assemblies
+            .Where(assembly => !featureBuilder.SourceGeneratedAssemblies.Contains(assembly))
             .SelectMany(static assembly => assembly.GetTypes())
             .Where(static type =>
                 type is { IsClass: true, IsAbstract: false } &&

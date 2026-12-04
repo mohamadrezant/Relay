@@ -82,6 +82,8 @@ Relay is designed around a simple idea:
 
   * [Dispatcher In-Memory Adapter](#dispatcher-in-memory-adapter)
   * [Handler Assembly Scanning](#handler-assembly-scanning)
+  * [Source-Generated Registrations](#source-generated-registrations)
+  * [Source Generator Cost](#source-generator-cost)
   * [Mapper In-Memory Adapter](#mapper-in-memory-adapter)
   * [Validation In-Memory Adapter](#validation-in-memory-adapter)
   * [Authorization In-Memory Adapter](#authorization-in-memory-adapter)
@@ -166,7 +168,7 @@ Relay Mapper supports:
 * Generic mapping
 * Reflection-based mapping
 * Mapping profiles
-* Collection mapping
+* Collection mapping, compiled once per profile and type pair
 * `IQueryable` projection
 * Expression-based mapping
 
@@ -200,6 +202,7 @@ Relay provides:
 * Assembly discovery
 * Microsoft DI integration
 * In-memory adapters
+* Source-generated registrations (compile-time, AOT friendly)
 
 ---
 
@@ -241,6 +244,7 @@ Relay
 │
 ├── Relay.DependencyInjection
 ├── Relay.FeatureBuilder.Abstractions
+├── Relay.SourceGenerator
 │
 ├── Authorization/
 │   ├── Relay.Authorization
@@ -268,6 +272,8 @@ src/
 │
 ├── Relay.FeatureBuilder.Abstractions/
 │
+├── Relay.SourceGenerator/
+│
 ├── Authorization/
 │   ├── Relay.Authorization/
 │   └── Relay.Authorization.Adapters.InMemory/
@@ -293,6 +299,8 @@ All current projects target:
 .NET 10
 .NET 11
 ```
+
+The `Relay.SourceGenerator` analyzer targets `netstandard2.0`, as Roslyn analyzers must. It is built by the solution and shipped inside the `Relay.DependencyInjection` package.
 
 ---
 
@@ -1049,13 +1057,13 @@ int Order
 
 Relay orders the behaviors before constructing the pipeline.
 
-The current Dispatcher uses:
+The in-memory Dispatcher adapter resolves and sorts the behaviors once per request type:
 
 ```csharp
-.OrderByDescending(b => b.Order)
+.OrderBy(b => b.Order)
 ```
 
-when building the pipeline.
+and then composes the pipeline from the highest `Order` down to the lowest, so the lowest `Order` ends up outermost.
 
 Therefore, the effective nesting should be considered when assigning `Order`.
 
@@ -1081,6 +1089,22 @@ Order 300   after
 Order 200   after
 Order 100   after
 ```
+
+The same call order as a diagram:
+
+```mermaid
+flowchart TB
+    Send["SendCommandAsync / SendQueryAsync / PublishNotificationAsync"] --> B100["Order 100 · before"]
+    B100 --> B200["Order 200 · before"]
+    B200 --> B300["Order 300 · before"]
+    B300 --> H["Handler.InvokeAsync"]
+    H --> A300["Order 300 · after"]
+    A300 --> A200["Order 200 · after"]
+    A200 --> A100["Order 100 · after"]
+    A100 --> Done["Response / completion"]
+```
+
+Registration order is the reverse of call order: behaviors are sorted ascending by `Order` and composed from the highest `Order` down, so the first registered behavior (`Order 100`) wraps last and therefore runs first.
 
 Applications should define a consistent ordering convention for their behaviors.
 
@@ -2065,6 +2089,82 @@ ServiceLifetime.Scoped
 
 This means an application normally does not need to register every handler manually.
 
+Assemblies that were built with `Relay.SourceGenerator` are skipped, because their handlers are already registered by the generated code. See [Source-Generated Registrations](#source-generated-registrations).
+
+---
+
+# Source-Generated Registrations
+
+`Relay.SourceGenerator` is a Roslyn source generator. It is shipped inside `Relay.DependencyInjection` as an analyzer (`analyzers/dotnet/cs`), and it runs in every project that references Relay.
+
+At compile time it discovers concrete implementations of:
+
+```text
+ICommandHandler<,>
+IQueryHandler<,>
+INotificationHandler<>
+IEventListener<>
+IValidator<>
+IAuthorizer<>
+IMappingProfile<,>
+```
+
+and generates their registrations. The generated assembly publishes them from a module initializer, so they are applied when `AddRelay(...)` loads the assembly:
+
+```csharp
+var builder = services
+    .AddRelay("MyCompany.Application")
+    .Dispatcher()
+    .UseInMemory();
+
+builder.SourceGeneratedAssemblies.Contains(typeof(OrderCreatedHandler).Assembly); // true
+```
+
+The generated registrations use the same lifetimes as runtime discovery: scoped for handlers, validators, and authorizers, singleton for mapping profiles. The adapters then skip generated assemblies and keep scanning only the assemblies that were not built with the generator, so an assembly is never registered twice and generated assemblies never pay for `GetTypes`/`GetInterfaces` scanning.
+
+Because the registrations are generated instructions instead of reflection over type metadata, this path is AOT- and trimming-friendly.
+
+Pipeline behaviors are not generated; register them explicitly with `UsePipeline`.
+
+Limits worth knowing:
+
+* The generated code only sees types of its own compilation. A project that implements Relay contracts must reference `Relay.DependencyInjection` (directly or transitively) to receive the analyzer.
+* An assembly that implements Relay contracts without the analyzer keeps using runtime scanning; both paths produce the same registrations.
+* Assembly discovery itself still uses `DependencyContext` and `Assembly.Load`.
+
+The packed analyzer is verified from the outside by `benchmarks/Relay.PackageSmokeTest`. That project has no project reference: it restores `Relay.DependencyInjection` 1.1.1 from `artifacts/packages` into a dedicated folder and fails unless the analyzer shipped in the `.nupkg` generated `Relay.Generated.RelayRegistrations` in the consuming assembly, `AddRelay` applied the generated descriptors, and the dispatcher, validator, and mapper resolve through them:
+
+```bash
+dotnet pack Relay.slnx -c Release -o artifacts/packages
+dotnet run --project benchmarks/Relay.PackageSmokeTest -c Release
+```
+
+See [Source Generator Cost](#source-generator-cost) for what the generator costs a build and a startup.
+
+---
+
+# Source Generator Cost
+
+`benchmarks/Relay.SourceGenerator.Cost` measures what the generator adds to a build and to application startup, so the compile-time claim stays checkable. It runs the generator over a synthetic project with 300 Relay types (900 registrations in 15 files), then measures publishing and applying those registrations plus the runtime scan that generated assemblies skip.
+
+Measured on .NET 10.0.10, 16 cores, Release build, over five separate runs; the table shows the last one, and the incremental phase is the best of five runs inside it (`dotnet run --project benchmarks/Relay.SourceGenerator.Cost -c Release`):
+
+| Phase                                       | Elapsed  | Allocated | Notes                                                                  |
+| ------------------------------------------- | -------- | --------- | ---------------------------------------------------------------------- |
+| Generator cold run (900 registrations)      | 155 ms   | 11.3 MB   | 464 KB generated source                                                |
+| Generator incremental run (no changes)      | 0.38 ms  | 7.7 KB    | the first run after the cold run takes 6.2 ms                           |
+| Generator run after adding one file        | 118 ms   | 6.1 MB    | 960 registrations                                                      |
+| Registration publish (module initializer)   | 49 ns    | 0 B       | per assembly                                                           |
+| Descriptor apply (`services.Add`)            | 16 ns    | 21 B      | per registration                                                       |
+| `AddRelay` startup (7 descriptors)          | 4.1 µs   | 2.8 KB    | mostly the dependency-context walk, which every `AddRelay` pays           |
+| Reflection scan of the same assembly        | 2.0 µs   | 0.7 KB    | the fallback path, not paid by assemblies with generated registrations   |
+
+The generator adds roughly **0.5 ms of build time per Relay type** and **about 50 ns per assembly at startup**; each registration then costs **16 ns** to add, so startup cost does not scale with reflection. The largest single cost is the generated source (about 0.5 KB per registration), which is parsed like any other source file.
+
+The five runs stayed within a few percent of each other: the cold run moved between 145 ms and 155 ms, the incremental run between 0.38 ms and 0.41 ms, the run after an edit between 111 ms and 118 ms, and publishing between 43 ns and 49 ns per assembly, so the verdict does not depend on a lucky run.
+
+The incremental numbers matter most in an IDE: an unchanged compilation regenerates in under a millisecond, so typing does not re-run the semantic analysis of every handler. The harness exits non-zero when the cold run exceeds 1 s for 300 types, the incremental run exceeds 5 ms, the publish exceeds 1 µs per assembly, or `AddRelay` exceeds 500 µs, so a regression in these numbers fails the check.
+
 ---
 
 # Mapper In-Memory Adapter
@@ -2505,13 +2605,13 @@ The costs:
 
 * Three packages with different APIs, release cycles, and version alignment to keep in sync.
 * MediatR and AutoMapper have adopted a commercial licensing model for commercial use; FluentValidation remains open source.
-* Handler resolution, validator discovery, and profile construction run through reflection at runtime, and wiring mistakes surface at runtime.
+* Handler resolution, validator discovery, and profile construction run through reflection at runtime, and wiring mistakes surface at runtime. Relay still resolves implementations through the DI container at runtime; only its registration can be generated at compile time.
 
 ## Relay
 
 * One entry point: `Relay.DependencyInjection` brings Dispatcher, Mapper, Validation, and Authorization with the default in-memory implementations through transitive dependencies.
 * Cross-cutting concerns are pipeline behaviors with an explicit `Order`; notifications and events support sequential, parallel, and OutBox invocation modes; Outbox and pagination contracts are included.
-* Mapping profiles are expression trees compiled once per profile instance and cached, and the same expression drives `ProjectTo` for `IQueryable` projection.
+* Mapping profiles are expression trees compiled once per source/destination pair and cached, one compiled collection mapper is cached per element-type pair, and the same expression drives `ProjectTo` for `IQueryable` projection.
 * The dispatcher returns the pipeline task directly with no extra async layer.
 * MIT licensed.
 
@@ -2519,24 +2619,27 @@ The trade-offs:
 
 * A much smaller community and ecosystem than the MediatR stack.
 * The validation and mapping contracts are deliberately minimal; FluentValidation's rule DSL and AutoMapper's member configuration are more expressive.
-* Like the MediatR stack, handler resolution runs through the DI container at runtime, so wiring mistakes surface at runtime, not at compile time.
+* Like the MediatR stack, handler resolution runs through the DI container at runtime, so a resolved service can still be missing. Registrations themselves can be generated at compile time (`Relay.SourceGenerator`), which removes runtime type scanning for generated assemblies.
 
 ## Performance
 
-Rough measurements on a single machine (.NET 10, Release build, single thread, warm `Stopwatch` loops with auto-tuned iteration counts). Treat them as orders of magnitude, not certified microbenchmarks. The competitor numbers use the last open-source releases: MediatR 12.5.0, AutoMapper 14.0.0, and FluentValidation 12.2.0.
+Measured with [`benchmarks/Relay.Benchmarks`](benchmarks/Relay.Benchmarks): a console harness that builds every scenario in its own container, warms it up, and keeps the best of seven passes of 200,000 dispatches, 500,000 single-object maps, 20,000 list maps, and 200,000 validations. Environment: .NET 10.0.10, Release build, `DOTNET_TieredCompilation=0`, single thread, 16 logical processors; three consecutive runs agreed within roughly 10%. Treat the numbers as orders of magnitude on one machine, not certified microbenchmarks. The competitor numbers use the last open-source releases: MediatR 12.5.0, AutoMapper 14.0.0, and FluentValidation 12.2.0.
 
-| Scenario (happy path)          | Direct call     | MediatR / AutoMapper / FluentValidation | Relay              |
-| ------------------------------ | --------------- | --------------------------------------- | ------------------ |
-| Dispatch one command (no behaviors) | 16 ns / 72 B   | 217 ns / 225 B (MediatR)             | 103 ns / 104 B     |
-| Map one object                 | –               | 202 ns / 32 B (AutoMapper)              | 22 ns / 32 B       |
-| Map a 1,000-item list          | –               | ~26 µs / 48.6 KB (AutoMapper)           | ~73 µs / 32 KB     |
-| Validate one valid object      | –               | 542 ns / 632 B (FluentValidation)       | 45 ns / 112 B      |
+| Scenario (happy path)              | Direct call   | MediatR / AutoMapper / FluentValidation | Relay             |
+| ---------------------------------- | ------------- | --------------------------------------- | ----------------- |
+| Dispatch one command (no behaviors) | 7 ns / 24 B   | 167 ns / 216 B (MediatR)                 | 123 ns / 24 B     |
+| Dispatch one command (2 behaviors)  | –             | 351 ns / 512 B (MediatR)                 | 229 ns / 232 B    |
+| Map one object                      | –             | 65 ns / 48 B (AutoMapper)                | 65 ns / 48 B      |
+| Map a 1,000-item list               | –             | ~11 µs / 64.6 KB (AutoMapper)            | ~7.8 µs / 56.1 KB |
+| Validate one valid object           | –             | ~200 ns / 632 B (FluentValidation)       | ~14 ns / 96 B     |
 
 What the numbers say:
 
 * A direct call is always the fastest option; any mediator adds a per-call constant on top.
-* With no behaviors configured, Relay skips pipeline construction entirely and invokes the handler directly (~104 ns per dispatch in this test). The same fast path applies to notifications and events, where behaviors are resolved once per publish/raise instead of once per handler. When behaviors are configured, the pipeline is rebuilt per dispatch.
-* Mapping a single object is where Relay's compiled-and-cached expression shines; for large lists AutoMapper's typed list path is faster, while Relay allocates less.
+* With no behaviors configured, Relay skips pipeline construction entirely and invokes the handler directly: 123 ns against 167 ns, with 24 B against MediatR's 216 B, because nothing is allocated per dispatch.
+* With behaviors configured, Relay composes the pipeline once per request type for the scope and reuses it; the same behavior instances serve later dispatches. It stays ahead of MediatR in time and allocations (229 ns / 232 B against 351 ns / 512 B).
+* Mapping a single object is a compiled-and-cached expression on both sides, so the two are now at parity (65 ns and 48 B each).
+* Mapping a 1,000-item list is where the compiled collection mapper pays off: Relay iterates the typed list into a pre-sized destination without boxing and allocates less than AutoMapper (~7.8 µs / 56.1 KB against ~11 µs / 64.6 KB). Earlier releases used a boxed, reflection-driven per-item path and measured roughly 73 µs here.
 * FluentValidation's rule engine costs more per validation than Relay's minimal validator contract, in exchange for a far more expressive DSL.
 
 ## Summary
@@ -2544,7 +2647,7 @@ What the numbers say:
 |                                        | Direct calls             | MediatR + FluentValidation + AutoMapper                        | Relay                                     |
 | -------------------------------------- | ------------------------ | -------------------------------------------------------------- | ----------------------------------------- |
 | Packages to reference                  | none                     | three                                                          | one (`Relay.DependencyInjection`)         |
-| Wiring checked                         | at compile time          | at runtime                                                     | at runtime                                |
+| Wiring checked                         | at compile time          | at runtime                                                     | registrations at compile time, resolution at runtime |
 | Cross-cutting pipeline                 | manual, per call site    | pipeline behaviors                                             | pipeline behaviors with `Order`           |
 | Validation                             | manual method calls      | FluentValidation rule DSL                                      | `IValidator<T>` + resolver                |
 | Object mapping                         | manual method calls      | AutoMapper profiles                                            | expression profiles, compiled once        |
@@ -2562,6 +2665,8 @@ The current source structure naturally maps to these packages:
 ```text
 Relay.FeatureBuilder.Abstractions
 Relay.DependencyInjection
+
+Relay.SourceGenerator (analyzer, shipped inside Relay.DependencyInjection)
 
 Relay.Authorization
 Relay.Authorization.Adapters.InMemory
@@ -2592,6 +2697,8 @@ The dependency direction is:
 ```
 
 The adapters depend on their corresponding feature package.
+
+`Relay.SourceGenerator` is not a package of its own: it is packed into `Relay.DependencyInjection` under `analyzers/dotnet/cs` and has no runtime assembly reference.
 
 ---
 
@@ -2627,6 +2734,7 @@ The current implementation contains:
 * Expression-based mapping
 * `IQueryable` projection
 * Mapping profile discovery
+* Compiled collection mapping
 * In-memory mapper adapter
 
 ### Validation
@@ -2658,6 +2766,7 @@ The current implementation contains:
 * Shared assembly discovery
 * Microsoft DI integration
 * `Done()` builder completion
+* Source-generated registrations (`Relay.SourceGenerator`)
 
 ---
 
@@ -2690,6 +2799,14 @@ Relay is intentionally lightweight, but several infrastructure decisions belong 
 Parallel execution should only be used when handlers are safe to run concurrently.
 
 For example, the same scoped `DbContext` should not be used concurrently by multiple parallel handlers.
+
+Exceptions thrown by parallel notification handlers and parallel event listeners are swallowed by the Dispatcher; only sequential handlers let exceptions reach the caller.
+
+## Pipeline caching
+
+The in-memory Dispatcher adapter caches the resolved behaviors and the composed pipeline per request type, for the lifetime of the dispatcher. The adapter is registered with scoped lifetime, so the cache lives as long as the scope and a new scope resolves and composes again.
+
+As a consequence, the behavior instances captured on the first dispatch of a request type in a scope are reused for the following dispatches of that type in the same scope. A custom Dispatcher that does not cache composites the pipeline per dispatch and resolves the behaviors again each time.
 
 ## Outbox
 

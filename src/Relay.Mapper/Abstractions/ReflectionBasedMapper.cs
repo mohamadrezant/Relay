@@ -1,6 +1,7 @@
 ﻿using System.Collections;
 using System.Collections.Concurrent;
 using System.Linq.Expressions;
+using System.Reflection;
 using Relay.Mapper.Contracts;
 
 namespace Relay.Mapper.Abstractions;
@@ -18,7 +19,11 @@ namespace Relay.Mapper.Abstractions;
 /// </remarks>
 public abstract class ReflectionBasedMapper : IMapper
 {
+    private static readonly Type NoElementType = typeof(void);
+
     private readonly ConcurrentDictionary<(Type Source, Type Destination), Func<object, object>> _compiledProfiles = [];
+    private readonly ConcurrentDictionary<(Type Source, Type Destination, Type Target, Type ListOrArraySourceType), Func<IEnumerable, object>> _collectionMappers = [];
+    private readonly ConcurrentDictionary<Type, Type> _enumerableElementTypes = [];
 
     /// <summary>
     /// Maps a source object to the specified destination type.
@@ -31,6 +36,13 @@ public abstract class ReflectionBasedMapper : IMapper
     {
         if (source is null)
             return default;
+
+        // fast path: a compiled profile already exists for this runtime source type and destination,
+        // so a repeated mapping needs one cache lookup instead of profile resolution
+        var sourceType = source.GetType();
+
+        if (_compiledProfiles.TryGetValue((sourceType, typeof(TDestination)), out var mapItem))
+            return mapItem(source) as TDestination;
 
         if (source is IEnumerable enumerable && source is not string)
         {
@@ -106,16 +118,300 @@ public abstract class ReflectionBasedMapper : IMapper
             throw new InvalidOperationException($"Mapping profile not found for {sourceElementType.Name} -> {destinationElementType.Name}");
         }
 
-        var mapItem = GetCompiledProfile(sourceElementType, destinationElementType, profile.Expression);
-
-        var resultList = new List<object>();
-
-        foreach (var item in sourceCollection)
+        // legacy non-generic IEnumerable target keeps the object-list path
+        if (destinationType == typeof(IEnumerable))
         {
-            resultList.Add(mapItem(item));
+            var mapItem = GetCompiledProfile(sourceElementType, destinationElementType, profile.Expression);
+
+            var resultList = new List<object>();
+
+            foreach (var item in sourceCollection)
+            {
+                resultList.Add(mapItem(item));
+            }
+
+            return resultList as TDestination;
         }
 
-        return ConvertToTargetCollection<TDestination>(resultList, destinationElementType);
+        // non-generic, non-array targets keep the pass-through behavior
+        if (!destinationType.IsGenericType && !destinationType.IsArray)
+            return sourceCollection as TDestination;
+
+        // sources that are exactly List<TSource> or TSource[] get a dedicated loop without a boxed enumerator
+        var listOrArraySourceType = GetListOrArraySourceType(sourceCollection.GetType(), sourceElementType);
+
+        var mapper = _collectionMappers.GetOrAdd(
+            (sourceElementType, destinationElementType, destinationType, listOrArraySourceType),
+            static (key, expression) => BuildCollectionMapper(key.Source, key.Destination, key.Target, key.ListOrArraySourceType, (LambdaExpression)expression),
+            profile.Expression);
+
+        return mapper(sourceCollection) as TDestination;
+    }
+
+    /// <summary>
+    /// Builds a compiled, strongly typed collection mapper that iterates the source sequence,
+    /// applies the mapping profile inline, and populates the destination collection without
+    /// per-item boxing. Sources that do not implement the typed enumerable interface fall
+    /// back to the boxed per-item path inside the same compiled delegate.
+    /// </summary>
+    /// <param name="sourceElementType">The runtime element type of the source collection.</param>
+    /// <param name="destinationElementType">The element type of the destination collection.</param>
+    /// <param name="targetType">The requested destination collection type.</param>
+    /// <param name="listOrArraySourceType">The runtime source type when it is exactly a <see cref="List{T}"/> or an array of the source element type; otherwise <see langword="null"/>.</param>
+    /// <param name="profile">The mapping profile expression to apply to each item.</param>
+    /// <returns>A compiled delegate that maps a source sequence to the destination collection.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when the requested collection type is not supported.
+    /// </exception>
+    private static Func<IEnumerable, object> BuildCollectionMapper(Type sourceElementType, Type destinationElementType, Type targetType, Type listOrArraySourceType, LambdaExpression profile)
+    {
+        Type collectionType;
+        bool materializeToArray = false;
+
+        if (targetType.IsArray)
+        {
+            collectionType = typeof(List<>).MakeGenericType(destinationElementType);
+            materializeToArray = true;
+        }
+        else
+        {
+            var genericDefinition = targetType.GetGenericTypeDefinition();
+
+            if (genericDefinition == typeof(IEnumerable<>) ||
+                genericDefinition == typeof(ICollection<>) ||
+                genericDefinition == typeof(IReadOnlyCollection<>) ||
+                genericDefinition == typeof(IReadOnlyList<>) ||
+                genericDefinition == typeof(List<>))
+            {
+                collectionType = typeof(List<>).MakeGenericType(destinationElementType);
+            }
+            else if (genericDefinition == typeof(HashSet<>))
+            {
+                collectionType = typeof(HashSet<>).MakeGenericType(destinationElementType);
+            }
+            else
+            {
+                throw new InvalidOperationException($"Collection type '{targetType.Name}' is not supported.");
+            }
+        }
+
+        var addMethod = collectionType.GetMethod("Add", [destinationElementType])
+            ?? throw new InvalidOperationException($"Add method not found on {collectionType.Name}");
+
+        var toArrayMethod = materializeToArray
+            ? collectionType.GetMethod("ToArray")
+            : null;
+
+        var moveNextMethod = typeof(IEnumerator).GetMethod(nameof(IEnumerator.MoveNext))!;
+        var typedGetEnumeratorMethod = typeof(IEnumerable<>).MakeGenericType(sourceElementType).GetMethod(nameof(IEnumerable.GetEnumerator))!;
+        var objectGetEnumeratorMethod = typeof(IEnumerable).GetMethod(nameof(IEnumerable.GetEnumerator))!;
+        var disposeMethod = typeof(IDisposable).GetMethod(nameof(IDisposable.Dispose))!;
+
+        var source = Expression.Parameter(typeof(IEnumerable), "source");
+        var collection = Expression.Variable(collectionType, "collection");
+
+        var typedSource = Expression.Convert(source, typeof(IEnumerable<>).MakeGenericType(sourceElementType));
+        var typedEnumerator = Expression.Variable(typeof(IEnumerator<>).MakeGenericType(sourceElementType), "enumerator");
+        var typedItem = Expression.Variable(sourceElementType, "item");
+
+        if (listOrArraySourceType is not null)
+        {
+            return BuildListOrArrayMapper(
+                source,
+                collection,
+                sourceElementType,
+                listOrArraySourceType,
+                addMethod,
+                toArrayMethod,
+                profile);
+        }
+
+        var typedBreak = Expression.Label("break");
+        var typedLoop = Expression.Loop(
+            Expression.IfThenElse(
+                Expression.Call(typedEnumerator, moveNextMethod),
+                Expression.Block(
+                    Expression.Assign(typedItem, Expression.Property(typedEnumerator, nameof(IEnumerator<>.Current))),
+                    Expression.Call(collection, addMethod, Expression.Invoke(profile, typedItem))),
+                Expression.Break(typedBreak)),
+            typedBreak);
+
+        // sources that do not implement IEnumerable<TSource> keep working through the boxed profile
+        var boxedMapItem = Expression.Constant(CompileProfile(sourceElementType, profile));
+        var boxedEnumerator = Expression.Variable(typeof(IEnumerator), "enumerator");
+        var boxedItem = Expression.Variable(typeof(object), "item");
+
+        var boxedBreak = Expression.Label("break");
+        var boxedLoop = Expression.Loop(
+            Expression.IfThenElse(
+                Expression.Call(boxedEnumerator, moveNextMethod),
+                Expression.Block(
+                    Expression.Assign(boxedItem, Expression.Property(boxedEnumerator, nameof(IEnumerator.Current))),
+                    Expression.Call(collection, addMethod, Expression.Convert(Expression.Invoke(boxedMapItem, boxedItem), destinationElementType))),
+                Expression.Break(boxedBreak)),
+            boxedBreak);
+
+        var body = Expression.Block(
+            [collection],
+            Expression.Assign(collection, BuildCollectionConstruction(collectionType, source)),
+            Expression.IfThenElse(
+                Expression.TypeIs(source, typedSource.Type),
+                Expression.Block(
+                    [typedEnumerator, typedItem],
+                    Expression.Assign(typedEnumerator, Expression.Call(typedSource, typedGetEnumeratorMethod)),
+                    Expression.TryFinally(typedLoop, Expression.Call(typedEnumerator, disposeMethod))),
+                Expression.Block(
+                    [boxedEnumerator, boxedItem],
+                    Expression.Assign(boxedEnumerator, Expression.Call(source, objectGetEnumeratorMethod)),
+                    Expression.TryFinally(boxedLoop, Expression.IfThen(
+                        Expression.TypeIs(boxedEnumerator, typeof(IDisposable)),
+                        Expression.Call(Expression.Convert(boxedEnumerator, typeof(IDisposable)), disposeMethod))))),
+            materializeToArray
+                ? Expression.Convert(Expression.Call(collection, toArrayMethod!), typeof(object))
+                : Expression.Convert(collection, typeof(object)));
+
+        return Expression
+            .Lambda<Func<IEnumerable, object>>(body, source)
+            .Compile();
+    }
+
+    /// <summary>
+    /// Returns the runtime source type when it is exactly a <see cref="List{T}"/> or an array whose element
+    /// type is the source element type, so the collection mapper can use a dedicated loop for it.
+    /// </summary>
+    /// <param name="runtimeSourceType">The runtime type of the source collection.</param>
+    /// <param name="sourceElementType">The element type of the source collection.</param>
+    /// <returns>The runtime source type, or <see langword="null"/> when no dedicated loop applies.</returns>
+    private static Type GetListOrArraySourceType(Type runtimeSourceType, Type sourceElementType)
+    {
+        if (runtimeSourceType.IsGenericType &&
+            runtimeSourceType.GetGenericTypeDefinition() == typeof(List<>) &&
+            runtimeSourceType.GetGenericArguments()[0] == sourceElementType)
+        {
+            return runtimeSourceType;
+        }
+
+        if (runtimeSourceType.IsArray && runtimeSourceType.GetElementType() == sourceElementType)
+            return runtimeSourceType;
+
+        return null;
+    }
+
+    /// <summary>
+    /// Builds the compiled mapper for a source that is exactly a <see cref="List{T}"/> or an array. It iterates
+    /// with the concrete enumerator or index, so no enumerator is boxed, and pre-sizes lists by the source count.
+    /// </summary>
+    /// <param name="source">The source sequence parameter.</param>
+    /// <param name="collection">The destination collection variable.</param>
+    /// <param name="sourceElementType">The element type of the source collection.</param>
+    /// <param name="listOrArraySourceType">The exact runtime type of the source.</param>
+    /// <param name="addMethod">The typed <c>Add</c> method of the destination collection.</param>
+    /// <param name="toArrayMethod">The method converting the destination list to an array, or <see langword="null"/> for non-array targets.</param>
+    /// <param name="profile">The mapping profile expression to apply to each item.</param>
+    /// <returns>A compiled delegate that maps the source to the destination collection.</returns>
+    private static Func<IEnumerable, object> BuildListOrArrayMapper(
+        ParameterExpression source,
+        ParameterExpression collection,
+        Type sourceElementType,
+        Type listOrArraySourceType,
+        MethodInfo addMethod,
+        MethodInfo toArrayMethod,
+        LambdaExpression profile)
+    {
+        var collectionType = collection.Type;
+
+        // the inner block owns the concrete source and the loop variables; the outer block creates the
+        // destination first so lists can be pre-sized from the source count
+        var concreteSource = Expression.Variable(listOrArraySourceType, "concreteSource");
+        var item = Expression.Variable(sourceElementType, "item");
+        var breakLabel = Expression.Label("break");
+
+        Expression capacity = listOrArraySourceType.IsArray
+            ? Expression.ArrayLength(concreteSource)
+            : Expression.Property(concreteSource, nameof(List<object>.Count));
+
+        Expression newCollection = collectionType.GetGenericTypeDefinition() == typeof(List<>)
+            ? Expression.New(collectionType.GetConstructor([typeof(int)])!, capacity)
+            : Expression.New(collectionType.GetConstructor(Type.EmptyTypes)!);
+
+        var result = toArrayMethod is null
+            ? Expression.Convert(collection, typeof(object))
+            : Expression.Convert(Expression.Call(collection, toArrayMethod), typeof(object));
+
+        var addTo = Expression.Call(collection, addMethod, Expression.Invoke(profile, item));
+
+        Expression loop;
+
+        if (listOrArraySourceType.IsArray)
+        {
+            var index = Expression.Variable(typeof(int), "index");
+
+            loop = Expression.Block(
+                [index],
+                Expression.Assign(index, Expression.Constant(0)),
+                Expression.Loop(
+                    Expression.IfThenElse(
+                        Expression.LessThan(index, Expression.ArrayLength(concreteSource)),
+                        Expression.Block(
+                            Expression.Assign(item, Expression.ArrayIndex(concreteSource, index)),
+                            addTo,
+                            Expression.PostIncrementAssign(index)),
+                        Expression.Break(breakLabel)),
+                    breakLabel));
+        }
+        else
+        {
+            var enumeratorType = listOrArraySourceType.GetNestedType("Enumerator")?.MakeGenericType(sourceElementType)
+                ?? throw new InvalidOperationException($"Enumerator not found on {listOrArraySourceType.Name}");
+
+            var enumerator = Expression.Variable(enumeratorType, "enumerator");
+
+            loop = Expression.Block(
+                [enumerator],
+                Expression.Assign(enumerator, Expression.Call(concreteSource, listOrArraySourceType.GetMethod(nameof(IEnumerable.GetEnumerator))!)),
+                Expression.Loop(
+                    Expression.IfThenElse(
+                        Expression.Call(enumerator, enumeratorType.GetMethod(nameof(IEnumerator.MoveNext))!),
+                        Expression.Block(
+                            Expression.Assign(item, Expression.Property(enumerator, nameof(IEnumerator<>.Current))),
+                            addTo),
+                        Expression.Break(breakLabel)),
+                    breakLabel));
+        }
+
+        var body = Expression.Block(
+            [concreteSource, collection, item],
+            Expression.Assign(concreteSource, Expression.Convert(source, listOrArraySourceType)),
+            Expression.Assign(collection, newCollection),
+            loop,
+            result);
+
+        return Expression
+            .Lambda<Func<IEnumerable, object>>(body, source)
+            .Compile();
+    }
+
+    /// <summary>
+    /// Builds the collection construction expression, pre-sizing lists when the source exposes a count.
+    /// </summary>
+    /// <param name="collectionType">The concrete collection type to construct.</param>
+    /// <param name="source">The source sequence parameter.</param>
+    /// <returns>A new-expression that constructs the destination collection.</returns>
+    private static NewExpression BuildCollectionConstruction(Type collectionType, ParameterExpression source)
+    {
+        var isList = collectionType.GetGenericTypeDefinition() == typeof(List<>);
+
+        if (isList)
+        {
+            var capacity = Expression.Condition(
+                Expression.TypeIs(source, typeof(ICollection)),
+                Expression.Property(Expression.Convert(source, typeof(ICollection)), nameof(ICollection.Count)),
+                Expression.Constant(0, typeof(int)));
+
+            return Expression.New(collectionType.GetConstructor([typeof(int)])!, capacity);
+        }
+
+        return Expression.New(collectionType.GetConstructor(Type.EmptyTypes)!);
     }
 
     /// <summary>
@@ -140,8 +436,6 @@ public abstract class ReflectionBasedMapper : IMapper
     /// <returns>A compiled delegate that maps a boxed source object to a boxed destination object.</returns>
     private static Func<object, object> CompileProfile(Type sourceType, Expression expression)
     {
-        // compile the strongly typed lambda first: a LambdaExpression constant inside Invoke
-        // would be compiled again on every invocation
         var compiledLambda = ((LambdaExpression)expression).Compile();
 
         var parameter = Expression.Parameter(typeof(object));
@@ -165,7 +459,7 @@ public abstract class ReflectionBasedMapper : IMapper
     /// <see langword="true"/> when the type represents an enumerable or array;
     /// otherwise, <see langword="false"/>.
     /// </returns>
-    private static bool IsCollectionType(Type type)
+    private bool IsCollectionType(Type type)
     {
         if (type == typeof(IEnumerable))
             return true;
@@ -183,7 +477,7 @@ public abstract class ReflectionBasedMapper : IMapper
     /// <returns>
     /// The collection element type, or <see cref="object"/> when the element type cannot be determined.
     /// </returns>
-    private static Type GetCollectionElementType(IEnumerable collection)
+    private Type GetCollectionElementType(IEnumerable collection)
     {
         var collectionType = collection.GetType();
 
@@ -199,109 +493,6 @@ public abstract class ReflectionBasedMapper : IMapper
         }
 
         return typeof(object);
-    }
-
-    /// <summary>
-    /// Converts mapped objects into the requested destination collection type.
-    /// </summary>
-    /// <typeparam name="TDestination">The destination collection type.</typeparam>
-    /// <param name="items">The mapped objects.</param>
-    /// <param name="elementType">The destination collection element type.</param>
-    /// <returns>An instance of the requested destination collection type.</returns>
-    /// <exception cref="InvalidOperationException">
-    /// Thrown when the requested collection type is not supported.
-    /// </exception>
-    private static TDestination ConvertToTargetCollection<TDestination>(List<object> items, Type elementType)
-        where TDestination : class
-    {
-        var targetType = typeof(TDestination);
-
-        if (targetType == typeof(IEnumerable))
-            return items as TDestination;
-
-        if (targetType.IsArray)
-        {
-            var array = Array.CreateInstance(elementType, items.Count);
-
-            for (var i = 0; i < items.Count; i++)
-            {
-                array.SetValue(items[i], i);
-            }
-
-            return array as TDestination;
-        }
-
-        if (!targetType.IsGenericType)
-            return items as TDestination;
-
-        var genericDefinition = targetType.GetGenericTypeDefinition();
-
-        if (genericDefinition == typeof(IEnumerable<>) ||
-            genericDefinition == typeof(ICollection<>) ||
-            genericDefinition == typeof(IReadOnlyCollection<>) ||
-            genericDefinition == typeof(IReadOnlyList<>) ||
-            genericDefinition == typeof(List<>))
-        {
-            return CreateList<TDestination>(elementType, items);
-        }
-
-        if (genericDefinition == typeof(HashSet<>))
-        {
-            return CreateHashSet<TDestination>(elementType, items);
-        }
-
-        throw new InvalidOperationException($"Collection type '{targetType.Name}' is not supported.");
-    }
-
-    /// <summary>
-    /// Creates a generic list containing the specified mapped objects.
-    /// </summary>
-    /// <typeparam name="TDestination">The destination collection type.</typeparam>
-    /// <param name="elementType">The element type of the destination collection.</param>
-    /// <param name="items">The mapped objects to add to the list.</param>
-    /// <returns>The created list cast to the destination collection type.</returns>
-    private static TDestination CreateList<TDestination>(Type elementType, List<object> items)
-        where TDestination : class
-    {
-        var listType = typeof(List<>).MakeGenericType(elementType);
-
-        var list = (IList)Activator.CreateInstance(listType)
-            ?? throw new InvalidOperationException($"Unable to create collection of type {listType.Name}");
-
-        foreach (var item in items)
-        {
-            list.Add(item);
-        }
-
-        return list as TDestination;
-    }
-
-    /// <summary>
-    /// Creates a generic hash set containing the specified mapped objects.
-    /// </summary>
-    /// <typeparam name="TDestination">The destination collection type.</typeparam>
-    /// <param name="elementType">The element type of the destination collection.</param>
-    /// <param name="items">The mapped objects to add to the hash set.</param>
-    /// <returns>The created hash set cast to the destination collection type.</returns>
-    private static TDestination CreateHashSet<TDestination>(Type elementType, List<object> items)
-        where TDestination : class
-    {
-        var hashSetType = typeof(HashSet<>).MakeGenericType(elementType);
-
-        var hashSet = Activator.CreateInstance(hashSetType)
-            ?? throw new InvalidOperationException($"Unable to create collection of type {hashSetType.Name}");
-
-        var addMethod = hashSetType.GetMethod(nameof(ISet<>.Add))
-            ?? throw new InvalidOperationException($"Add method not found on {hashSetType.Name}");
-
-        // shortcut: HashSet<T> exposes no non-generic Add, so items still go through reflection; upgrade to a compiled add wrapper if this shows up in a profile
-
-        foreach (var item in items)
-        {
-            addMethod.Invoke(hashSet, [item]);
-        }
-
-        return hashSet as TDestination;
     }
 
     /// <summary>
@@ -326,7 +517,27 @@ public abstract class ReflectionBasedMapper : IMapper
     /// <returns>
     /// The enumerable element type, or <see langword="null"/> when the type does not represent a generic enumerable.
     /// </returns>
-    private static Type GetEnumerableElementType(Type type)
+    /// <remarks>
+    /// The element type is resolved once per type and cached, so repeated mappings do not
+    /// enumerate the type's interfaces again.
+    /// </remarks>
+    private Type GetEnumerableElementType(Type type)
+    {
+        var elementType = _enumerableElementTypes.GetOrAdd(
+            type,
+            static runtimeType => ResolveEnumerableElementType(runtimeType) ?? NoElementType);
+
+        return elementType == NoElementType ? null : elementType;
+    }
+
+    /// <summary>
+    /// Determines the element type represented by the specified enumerable type.
+    /// </summary>
+    /// <param name="type">The type to inspect.</param>
+    /// <returns>
+    /// The enumerable element type, or <see langword="null"/> when the type does not represent a generic enumerable.
+    /// </returns>
+    private static Type ResolveEnumerableElementType(Type type)
     {
         if (type.IsArray)
             return type.GetElementType();

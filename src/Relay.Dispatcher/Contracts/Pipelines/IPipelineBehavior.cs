@@ -1,18 +1,24 @@
 ﻿namespace Relay.Dispatcher.Contracts.Pipelines;
 
 /// <summary>
-/// Defines a pipeline behavior that can intercept and process a request
-/// before and/or after the next component in the pipeline.
+/// Non-generic marker interface for pipeline behaviors to enable caching.
 /// </summary>
-/// <typeparam name="TRequest">The type of request processed by the pipeline.</typeparam>
-public interface IPipelineBehavior<in TRequest>
-    where TRequest : notnull
+public interface IPipelineBehavior
 {
     /// <summary>
     /// Gets the execution order of the pipeline behavior.
     /// </summary>
     int Order { get; }
+}
 
+/// <summary>
+/// Defines a pipeline behavior that can intercept and process a request
+/// before and/or after the next component in the pipeline.
+/// </summary>
+/// <typeparam name="TRequest">The type of request processed by the pipeline.</typeparam>
+public interface IPipelineBehavior<in TRequest> : IPipelineBehavior
+    where TRequest : notnull
+{
     /// <summary>
     /// Handles the request and optionally invokes the next component in the pipeline.
     /// </summary>
@@ -30,15 +36,10 @@ public interface IPipelineBehavior<in TRequest>
 /// </summary>
 /// <typeparam name="TRequest">The type of request processed by the pipeline.</typeparam>
 /// <typeparam name="TResponse">The type of response produced by the pipeline.</typeparam>
-public interface IPipelineBehavior<in TRequest, TResponse>
+public interface IPipelineBehavior<in TRequest, TResponse> : IPipelineBehavior
     where TRequest : notnull
     where TResponse : notnull
 {
-    /// <summary>
-    /// Gets the execution order of the pipeline behavior.
-    /// </summary>
-    int Order { get; }
-
     /// <summary>
     /// Handles the request and optionally invokes the next component in the pipeline.
     /// </summary>
